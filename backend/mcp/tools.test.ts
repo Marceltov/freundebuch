@@ -72,7 +72,7 @@ const run = async (v: Seed["a"], name: string, args: object): Promise<Json> => {
   const r = await toolByName(name)!.run(v, args);
   const books = r.books as Json[] | undefined;
   if (v.books.length > 1) return r;
-  const { book, ...rest } = books?.length === 1 ? { ...books[0], next: r.next } : r; // eslint-disable-line @typescript-eslint/no-unused-vars
+  const { book, ...rest } = books?.length === 1 ? { ...books[0], guidance: r.guidance } : r; // eslint-disable-line @typescript-eslint/no-unused-vars
   return rest;
 };
 const factId = async (text: string) => (await unchecked().selectFrom("facts").select("id").where("text", "=", text).executeTakeFirstOrThrow()).id;
@@ -87,9 +87,9 @@ const lunch = (over: object = {}) => ({
   ...over,
 });
 
-describe("next: what Claude does after a call", () => {
-  test("every tool's output declares next", () => {
-    for (const t of TOOLS) expect(t.output.shape, t.name).toHaveProperty("next");
+describe("guidance: what Claude does after a call", () => {
+  test("every tool's output declares guidance", () => {
+    for (const t of TOOLS) expect(t.output.shape, t.name).toHaveProperty("guidance");
   });
 
   test("record returns what it filed, and next reads it back with each situation's day and what was already there", async () => {
@@ -159,7 +159,7 @@ describe("next: what Claude does after a call", () => {
       expect.objectContaining({ fromName: "Marina", toName: "Alice", label: "Vermieterin", created: true }),
       expect.objectContaining({ fromName: "Marina", toName: "Bob", label: "Vermieterin", created: true }),
     ]);
-    expect(r.next).toEqual([
+    expect(r.guidance).toEqual([
       "Read back in one or two sentences what you filed, part by part, with the day (2026-10-22) and the links.",
       "Marina is new in the book: say so in the read-back.",
       `Anna's situation "sucht ein Auto" nudges on ${SIX_WEEKS()}, a default because you gave no checkAfter: tell the user, and change it with correct (edit, table facts, patch { checkAfter }) if they want another day.`,
@@ -181,7 +181,7 @@ describe("next: what Claude does after a call", () => {
     expect(r.filed.dates).toEqual([
       expect.objectContaining({ personId: s.lena, kind: "birthday", date: "--03-02", url: expect.stringMatching(`^/p/${s.lena}#dates-`) }),
     ]);
-    expect(r.next).toEqual([
+    expect(r.guidance).toEqual([
       `Lena's situation "sucht einen Hund" nudges on ${SIX_WEEKS()}, a default because you gave no checkAfter: tell the user, and change it with correct (edit, table facts, patch { checkAfter }) if they want another day.`,
     ]);
   });
@@ -190,14 +190,14 @@ describe("next: what Claude does after a call", () => {
     const args = { kind: "relationship", from: s.lena, to: s.anna, label: "Kollegin", inverse: "Kollegin", visibility: "shared" };
     const first = await run(s.a, "relate", args);
     expect(first.relationships).toEqual([expect.objectContaining({ id: first.id, fromName: "Lena", toName: "Anna", created: true })]);
-    expect(first.next).toEqual([]);
+    expect(first.guidance).toEqual([]);
     const again = await run(s.a, "relate", { ...args, from: s.anna, to: s.lena, label: "Kolleg:in", inverse: "Kolleg:in" });
     expect(again.relationships).toEqual([expect.objectContaining({ id: first.id, label: "Kollegin", created: false })]);
-    expect(again.next).toEqual([`Lena is already Kollegin of Anna (relationship ${first.id}): it was kept as it was, nothing new was filed.`]);
+    expect(again.guidance).toEqual([`Lena is already Kollegin of Anna (relationship ${first.id}): it was kept as it was, nothing new was filed.`]);
     await run(s.a, "relate", { kind: "group", name: "Uni", members: [s.anna], visibility: "shared" });
     const group = await run(s.a, "relate", { kind: "group", name: "Uni", members: [s.anna, s.lena], visibility: "shared" });
     expect(group).toMatchObject({ added: 1, already: 1 });
-    expect(group.next).toEqual(["1 of them was in Uni already; nothing changed for them."]);
+    expect(group.guidance).toEqual(["1 of them was in Uni already; nothing changed for them."]);
   });
 
   test("correct: an outdated situation asks for the outcome; a fact made a situation gets its day", async () => {
@@ -208,38 +208,38 @@ describe("next: what Claude does after a call", () => {
     const auto = await factId("sucht ein Auto");
     const out = await run(s.a, "correct", { action: "outdated", id: auto });
     expect(out).toMatchObject({ corrected: true, fact: { id: auto, personId: s.anna, name: "Anna", kind: "situation", status: "outdated" } });
-    expect(out.next).toEqual([
+    expect(out.guidance).toEqual([
       'Anna\'s situation "sucht ein Auto" is outdated. When the user has told how it ended, file the outcome as a lasting fact with remember, if it is worth keeping.',
     ]);
     const job = await factId("new job");
     const edit = await run(s.a, "correct", { action: "edit", table: "facts", id: job, patch: { kind: "situation" } });
     expect(edit.fact).toMatchObject({ id: job, kind: "situation", checkAfter: SIX_WEEKS(), defaultCheckAfter: true, status: "current" });
-    expect(edit.next).toEqual([
+    expect(edit.guidance).toEqual([
       `Anna's situation "new job" nudges on ${SIX_WEEKS()}, a default because you gave no checkAfter: tell the user, and change it with correct (edit, table facts, patch { checkAfter }) if they want another day.`,
     ]);
-    expect((await run(s.a, "correct", { action: "rename", id: s.lena, name: "Lena M." })).next).toEqual([]);
+    expect((await run(s.a, "correct", { action: "rename", id: s.lena, name: "Lena M." })).guidance).toEqual([]);
   });
 
   test("correct: a fact made a trait says where it now shows", async () => {
     const hiking = await factId("likes hiking");
     const edit = await run(s.a, "correct", { action: "edit", table: "facts", id: hiking, patch: { kind: "personality" } });
     expect(edit.fact).toMatchObject({ id: hiking, kind: "personality", checkAfter: null });
-    expect(edit.next).toEqual([`"likes hiking" now shows under Anna's traits, as personality: how the person is.`]);
+    expect(edit.guidance).toEqual([`"likes hiking" now shows under Anna's traits, as personality: how the person is.`]);
     const need = await run(s.a, "correct", { action: "edit", table: "facts", id: hiking, patch: { kind: "need" } });
-    expect(need.next).toEqual([`"likes hiking" now shows under Anna's traits, as a need: something to plan around.`]);
+    expect(need.guidance).toEqual([`"likes hiking" now shows under Anna's traits, as a need: something to plan around.`]);
   });
 
   test("correct merge says what moved; gender says which word to put in it", async () => {
     const merge = await run(s.a, "correct", { action: "merge", id: s.anna, drop: s.tom });
     // Tom's birthday (A's private) moved; the Anna ↔ Tom relationship became one with herself and went.
     expect(merge.moved).toEqual({ facts: 0, promises: 0, dates: 1, exchanges: 0, relationships: 0, conversations: 0, groups: 0 });
-    expect(merge.next).toEqual([
+    expect(merge.guidance).toEqual([
       `Merged Tom into Anna: 1 date moved, and "Tom" now finds Anna. Look over Anna's briefing for anything doubled and fix it with correct.`,
     ]);
     await run(s.a, "relate", { kind: "relationship", from: s.lena, to: "me", label: "Nachbar:in", inverse: "Nachbar:in", visibility: "shared" });
     const gender = await run(s.a, "correct", { action: "gender", id: s.lena, gender: "female" });
     const id = gender.relabel[0].id;
-    expect(gender.next).toEqual([
+    expect(gender.guidance).toEqual([
       `Put Lena's word in "Lena is Nachbar:in of Alice" in her new gender: correct (edit, table relationships, id ${id}, patch { label }).`,
     ]);
   });
@@ -256,22 +256,22 @@ describe("next: what Claude does after a call", () => {
     };
     const r = await run(s.a, "remember", { visibility: "shared", looks: [{ person: s.lena, look }] });
     expect(r.counts.looks).toBe(1);
-    expect(r.next).toEqual([
+    expect(r.guidance).toEqual([
       "Say in a few words which parts you chose for Lena's avatar, and give the link to their page (in people) so the user can check it and change a part there.",
     ]);
     expect((await run(s.b, "briefing", { personId: s.lena })).person.look).toEqual(look);
     const cleared = await run(s.a, "remember", { visibility: "shared", looks: [{ person: s.lena, look: null }] });
-    expect(cleared.next).toEqual(["Lena's avatar is cleared: their initials show again."]);
+    expect(cleared.guidance).toEqual(["Lena's avatar is cleared: their initials show again."]);
     expect((await run(s.a, "briefing", { personId: s.lena })).person.look).toBeNull();
   });
 
   test("search answers from the hits, or tries another word when nothing matched", async () => {
     const r = await run(s.a, "search", { query: "hiking" });
     expect(r.hits.map((h: { kind: string }) => h.kind).sort()).toEqual(["fact", "transcript"]);
-    expect(r.next[0]).toMatch(/^Answer from the hits/);
+    expect(r.guidance[0]).toMatch(/^Answer from the hits/);
     const none = await run(s.b, "search", { query: "divorce" });
     expect(none.hits).toEqual([]);
-    expect(none.next).toEqual([
+    expect(none.guidance).toEqual([
       `Nothing holds "divorce": say so, and try once with another word or a shorter one (a stem: "Spiegel" for "Spiegeln") before giving up.`,
     ]);
   });
@@ -289,7 +289,7 @@ describe("next: what Claude does after a call", () => {
     const ids = r.relabel.map((x: { id: string }) => x.id);
     expect(ids.filter((x: string) => x === id)).toHaveLength(1);
     expect(new Set(ids).size).toBe(ids.length);
-    const lines = r.next.filter((l: string) => l.includes(id));
+    const lines = r.guidance.filter((l: string) => l.includes(id));
     expect(lines).toHaveLength(2);
     expect(lines.join(" ")).toMatch(/Anna's word.*patch \{ label \}.*Lena's word.*patch \{ inverse \}/);
   });
@@ -299,17 +299,17 @@ describe("next: what Claude does after a call", () => {
     const r = await run(s.a, "remember", { visibility: "shared", genders: [{ person: s.lena, gender: "female" }] });
     const id = r.relabel[0].id;
     expect(r.relabel).toEqual([{ id, fromId: s.lena, fromName: "Lena", toId: s.a.personId, toName: "Alice", label: "Nachbar:in", inverse: "Nachbar:in" }]);
-    expect(r.next).toEqual([
+    expect(r.guidance).toEqual([
       `Put Lena's word in "Lena is Nachbar:in of Alice" in her new gender: correct (edit, table relationships, id ${id}, patch { label }).`,
     ]);
     // The same gender again asks for nothing.
-    expect((await run(s.a, "remember", { visibility: "shared", genders: [{ person: s.lena, gender: "female" }] })).next).toEqual([]);
+    expect((await run(s.a, "remember", { visibility: "shared", genders: [{ person: s.lena, gender: "female" }] })).guidance).toEqual([]);
     // B may edit A's shared one too, so B is told the same; a private one of A's would never show.
     const fresh = async () => {
       await run(s.b, "correct", { action: "gender", id: s.lena, gender: null });
-      return (await run(s.b, "remember", { visibility: "shared", genders: [{ person: s.lena, gender: "female" }] })).next;
+      return (await run(s.b, "remember", { visibility: "shared", genders: [{ person: s.lena, gender: "female" }] })).guidance;
     };
-    expect(await fresh()).toEqual(r.next);
+    expect(await fresh()).toEqual(r.guidance);
     await run(s.a, "correct", { action: "visibility", table: "relationships", id, visibility: "private" });
     expect(await fresh()).toEqual([]);
   });
@@ -322,28 +322,30 @@ describe("next: what Claude does after a call", () => {
     expect(all.people.find((p: Json) => p.name === "Anna")).toMatchObject({ id: s.anna, groups: ["Laufgruppe"], url: expect.stringMatching(`/p/${s.anna}$`) });
     // The partner is in the book's writers group, named after the book, like anyone in a group.
     expect(all.people.find((p: Json) => p.name === "Bob")).toMatchObject({ id: s.b.personId, groups: ["Unser Buch"] });
-    expect(all.next).toEqual([]);
+    expect(all.guidance).toEqual([]);
   });
 
   test("people without a group lists only those in none, and offers to sort them in", async () => {
     await run(s.a, "relate", { kind: "group", name: "Laufgruppe", members: [s.anna, s.tom], visibility: "shared" });
     const none = await run(s.a, "people", { withoutGroup: true });
     expect(none.people.map((p: Json) => p.name)).toEqual(["Lena"]);
-    expect(none.next).toEqual(["Offer to put Lena in a group with relate (kind group); reuse one that fits (groups)."]);
+    expect(none.guidance).toEqual(["Offer to put Lena in a group with relate (kind group); reuse one that fits (groups)."]);
     await run(s.a, "relate", { kind: "group", name: "Laufgruppe", members: [s.lena], visibility: "shared" });
-    expect(await run(s.a, "people", { withoutGroup: true })).toMatchObject({ people: [], next: [] });
+    expect(await run(s.a, "people", { withoutGroup: true })).toMatchObject({ people: [], guidance: [] });
   });
 
   test("find_person asks which one, or whether someone is new", async () => {
-    expect((await run(s.a, "find_person", { name: "Anna" })).next).toEqual([]);
+    expect((await run(s.a, "find_person", { name: "Anna" })).guidance).toEqual([]);
     const none = await run(s.a, "find_person", { name: "Zoe" });
-    expect(none.next).toEqual(['No one in the book is called "Zoe". Ask the user whether this is someone new; if so, file them as a new person with record.']);
+    expect(none.guidance).toEqual([
+      'No one in the book is called "Zoe". Ask the user whether this is someone new; if so, file them as a new person with record.',
+    ]);
     await run(s.a, "record", asRamble(lunch({ people: [{ name: "Anna", present: true, confirmedNew: true }] })));
     const two = await run(s.a, "find_person", { name: "anna" });
     const [first, other] = two.people.map((p: Json) => p.id);
     expect(first).toBe(s.anna);
     // The context tells them apart, from what A may see.
-    expect(two.next).toEqual([
+    expect(two.guidance).toEqual([
       `2 people match "anna": Anna (id ${first}; Partner:in of Tom, last seen 2026-10-20), Anna (id ${other}; last seen 2026-10-22). Ask the user which one they mean; never guess.`,
     ]);
   });
@@ -357,7 +359,7 @@ describe("next: what Claude does after a call", () => {
     for (const date of ["2026-10-06", "2026-09-22"]) await run(s.a, "record", asRamble(lunch({ date })));
     const b = await run(s.a, "briefing", { personId: s.anna });
     expect(b.suggestedInterval).toBe(14);
-    expect(b.next).toEqual([
+    expect(b.guidance).toEqual([
       "Lead with who Anna is to us: Vermieterin of you both.",
       'Ask about "sucht ein Auto" first: its day to ask, 2026-10-01, has come. When the user tells how it went, mark it outdated with correct; news instead supersedes it, with a new checkAfter agreed with the user.',
       "Offer to check in with Anna every 14 days; save it with set_interval once the user agrees.",
@@ -376,17 +378,17 @@ describe("next: what Claude does after a call", () => {
     });
     const b = await run(s.a, "briefing", { personId: s.anna });
     expect(b.traits.needs.map((f: { text: string }) => f.text)).toEqual(["vegetarian", "nut allergy"]);
-    expect(b.next.slice(0, 2)).toEqual(["Lead with who Anna is to us: Vermieterin of you both.", "Keep in mind what Anna needs: vegetarian; nut allergy."]);
+    expect(b.guidance.slice(0, 2)).toEqual(["Lead with who Anna is to us: Vermieterin of you both.", "Keep in mind what Anna needs: vegetarian; nut allergy."]);
   });
 
   test("traits lists people and groups once each and names the needs to keep in mind", async () => {
     const g = await run(s.a, "relate", { kind: "group", name: "Laufgruppe", members: [s.tom, s.anna], visibility: "shared" });
-    expect((await run(s.a, "traits", { groups: [g.id] })).next).toEqual([]);
+    expect((await run(s.a, "traits", { groups: [g.id] })).guidance).toEqual([]);
     await run(s.a, "remember", { visibility: "shared", facts: [{ person: s.anna, text: "vegetarian", category: "health", kind: "need" }] });
     const r = await run(s.a, "traits", { people: [s.lena], groups: [g.id] });
     expect(r.people.map((p: { name: string }) => p.name)).toEqual(["Lena", "Anna", "Tom"]);
     expect(r.people[1].url).toMatch(new RegExp(`/p/${s.anna}$`));
-    expect(r.next).toEqual(["Keep these needs in mind for the plan: Anna: vegetarian."]);
+    expect(r.guidance).toEqual(["Keep these needs in mind for the plan: Anna: vegetarian."]);
   });
 
   test("whats_due suggests asking about the due situations", async () => {
@@ -395,7 +397,7 @@ describe("next: what Claude does after a call", () => {
       facts: [{ person: s.lena, text: "sucht einen Hund", category: "hobby", kind: "situation", checkAfter: "2026-10-01" }],
     });
     const due = await run(s.a, "whats_due", {});
-    expect(due.next).toEqual(['Suggest asking Lena about "sucht einen Hund": its day to ask, 2026-10-01, has come.']);
+    expect(due.guidance).toEqual(['Suggest asking Lena about "sucht einen Hund": its day to ask, 2026-10-01, has come.']);
   });
 
   test("whats_due lists a follow-up and its next line", async () => {
@@ -404,7 +406,7 @@ describe("next: what Claude does after a call", () => {
     expect(due.followUps).toEqual([
       expect.objectContaining({ id, kind: "overdue", personId: s.anna, name: "Anna", day: "2026-10-30", book: expect.objectContaining({ id: s.a.bookId }) }),
     ]);
-    expect(due.next).toContain(
+    expect(due.guidance).toContain(
       `The user checked in with Anna on 2026-10-30 (ticked in Todoist). Ask how it went and file it with record; if nothing is worth noting, correct contact (id ${id}).`,
     );
   });
@@ -414,7 +416,7 @@ describe("next: what Claude does after a call", () => {
     const due = await run(s.b, "whats_due", {});
     expect(due.followUps).toEqual([]);
     expect(JSON.stringify(due)).not.toContain(id);
-    expect(JSON.stringify(due.next)).not.toContain("Todoist");
+    expect(JSON.stringify(due.guidance)).not.toContain("Todoist");
     expect(JSON.stringify(await run(s.b, "briefing", { personId: s.anna }))).not.toContain("Todoist");
   });
 
@@ -429,7 +431,7 @@ describe("next: what Claude does after a call", () => {
   test("briefing next leads with the follow-up", async () => {
     const id = await addFollowUp(s.a, { kind: "overdue", personId: s.anna, day: "2026-10-30" });
     const b = await run(s.a, "briefing", { personId: s.anna });
-    expect(b.next[0]).toBe(
+    expect(b.guidance[0]).toBe(
       `The user checked in with Anna on 2026-10-30 (ticked in Todoist). Ask how it went and file it with record; if nothing is worth noting, correct contact (id ${id}).`,
     );
   });
@@ -444,15 +446,15 @@ describe("next: what Claude does after a call", () => {
     const situation = await addFollowUp(s.a, { kind: "situation", personId: s.anna, factId: house, day: "2026-10-21" });
     const overdue = await addFollowUp(s.a, { kind: "overdue", personId: s.anna, day: "2026-10-21" });
     const r = await run(s.a, "record", asRamble(lunch()));
-    expect(r.next).toContain(
+    expect(r.guidance).toContain(
       `The user asked Anna about "sucht ein Haus" on 2026-10-21. Ask how it went: news is filed with record and supersedes the situation with a new checkAfter agreed with the user; if it ended, mark it outdated with correct; if nothing came up, suggest a new checkAfter, agree it, set it with correct edit and then correct contact (id ${situation}).`,
     );
     // The lunch on the 22nd is newer than the last seen the overdue task was made from: that one is resolved.
-    expect(JSON.stringify(r.next)).not.toContain(overdue);
+    expect(JSON.stringify(r.guidance)).not.toContain(overdue);
     // The partner's record about Anna never carries A's follow-ups.
     const b = await run(s.b, "record", asRamble(lunch({ date: "2026-10-23", summary: "Bob's lunch.", transcript: "Bob's lunch." })));
-    expect(JSON.stringify(b.next)).not.toContain(situation);
-    expect(JSON.stringify(b.next)).not.toContain("Todoist");
+    expect(JSON.stringify(b.guidance)).not.toContain(situation);
+    expect(JSON.stringify(b.guidance)).not.toContain("Todoist");
   });
 
   test("experiences of a series asks about its open session follow-up", async () => {
@@ -471,10 +473,10 @@ describe("next: what Claude does after a call", () => {
       .execute();
     await addFollowUp(s.a, { kind: "session", personId: s.a.personId, seriesId: series, sessionDay: "2026-09-09", day: "2026-09-10" });
     const ex = await run(s.a, "experiences", { seriesId: series });
-    expect(ex.next[0]).toBe(
+    expect(ex.guidance[0]).toBe(
       `The user ticked "Hundeschule" on 2026-09-09. Ask whether it happened: file it with record (series ${series}), or correct series_skip.`,
     );
-    expect(JSON.stringify((await run(s.b, "experiences", { seriesId: series })).next)).not.toContain("ticked");
+    expect(JSON.stringify((await run(s.b, "experiences", { seriesId: series })).guidance)).not.toContain("ticked");
   });
 
   test("the partner can't close the user's follow-up with correct contact", async () => {
@@ -491,16 +493,16 @@ describe("next: what Claude does after a call", () => {
   });
 
   test("the read-only tools without anything to follow up answer with an empty next", async () => {
-    expect((await run(s.a, "groups", {})).next).toEqual([]);
-    expect((await run(s.a, "set_interval", { personId: s.anna, days: 14 })).next).toEqual([]);
-    expect((await run(s.a, "get_transcript", { conversationId: s.dinner })).next).toEqual([]);
+    expect((await run(s.a, "groups", {})).guidance).toEqual([]);
+    expect((await run(s.a, "set_interval", { personId: s.anna, days: 14 })).guidance).toEqual([]);
+    expect((await run(s.a, "get_transcript", { conversationId: s.dinner })).guidance).toEqual([]);
   });
 
   test("calendar_feed: an existing feed can't be shown again, so next offers replace", async () => {
-    expect((await run(s.a, "calendar_feed", {})).next).toEqual([
+    expect((await run(s.a, "calendar_feed", {})).guidance).toEqual([
       'Give the URL only to the user: anyone who has it can read these dates. In Google Calendar it goes under "From URL", which refreshes every few hours.',
     ]);
-    expect((await run(s.a, "calendar_feed", {})).next).toEqual([
+    expect((await run(s.a, "calendar_feed", {})).guidance).toEqual([
       "The user already has a feed, whose URL can't be shown again: tell them, and offer replace, which makes a new URL and stops the old one at once.",
     ]);
   });
@@ -512,19 +514,19 @@ describe("next never shows the other user's private items", () => {
       visibility: "private",
       facts: [{ person: s.anna, text: "heimliche Bewerbung", category: "work", kind: "situation", checkAfter: "2026-10-01" }],
     });
-    expect(JSON.stringify((await run(s.a, "briefing", { personId: s.anna })).next)).toContain("heimliche Bewerbung");
-    const seen = JSON.stringify([(await run(s.b, "briefing", { personId: s.anna })).next, (await run(s.b, "whats_due", {})).next]);
+    expect(JSON.stringify((await run(s.a, "briefing", { personId: s.anna })).guidance)).toContain("heimliche Bewerbung");
+    const seen = JSON.stringify([(await run(s.b, "briefing", { personId: s.anna })).guidance, (await run(s.b, "whats_due", {})).guidance]);
     expect(seen).not.toContain("heimliche Bewerbung");
     // A recorded Anna ↔ Tom as private Partner:in; to B it doesn't exist, so B's is new and next says nothing of A's.
     const rel = await run(s.b, "relate", { kind: "relationship", from: s.anna, to: s.tom, label: "Partner:in", inverse: "Partner:in", visibility: "shared" });
     expect(rel.relationships).toEqual([expect.objectContaining({ created: true })]);
-    expect(rel.next).toEqual([]);
+    expect(rel.guidance).toEqual([]);
   });
 
   test("a merge by B counts only what B may see: A's private birthday of Tom moves, but not into B's count", async () => {
     const merge = await run(s.b, "correct", { action: "merge", id: s.anna, drop: s.tom });
     expect(merge.moved).toEqual({ facts: 0, promises: 0, dates: 0, exchanges: 0, relationships: 0, conversations: 0, groups: 0 });
-    expect(merge.next).toEqual([
+    expect(merge.guidance).toEqual([
       'Merged Tom into Anna: nothing else moved, and "Tom" now finds Anna. Look over Anna\'s briefing for anything doubled and fix it with correct.',
     ]);
   });
@@ -540,7 +542,7 @@ describe("inbox", () => {
     await shareFile(s.b, text("Bobs Datei"), "text/plain");
     const r = await run(s.a, "inbox", { action: "list" });
     expect(r.files.map((f: Json) => f.id)).toEqual([mine.id]);
-    expect(r.next).toEqual([
+    expect(r.guidance).toEqual([
       "Work through each file with the user: file what it shows with record, passing its id in fileIds (its transcript is kept, the file goes); if nothing in it is worth filing, inbox done.",
       "Date what you file by when it happened: the day a file was shared (sharedOn) unless it shows another day, never the day it is reviewed.",
     ]);
@@ -553,7 +555,7 @@ describe("inbox", () => {
     for (let i = 0; i < 7; i++) await shareFile(s.a, text(`Datei ${i}`), "text/plain");
     const r = await run(s.a, "inbox", { action: "list" });
     expect(r.files).toHaveLength(5);
-    expect(r.next[2]).toBe("2 more wait; list again after these.");
+    expect(r.guidance[2]).toBe("2 more wait; list again after these.");
   });
 
   test("files shared together are named as a batch, with what to do about them", async () => {
@@ -567,7 +569,7 @@ describe("inbox", () => {
       [alone.id, null],
     ]);
     expect(r.batches).toEqual([{ batchId: "run-1234567", ids: [one.id, two.id] }]);
-    expect(r.next).toContain(
+    expect(r.guidance).toContain(
       `${one.id} and ${two.id} were shared together: offer to work them through as one thing, and pass all their ids to record in fileIds.`,
     );
     const inbox = TOOLS.find((t) => t.name === "inbox")!;
@@ -579,14 +581,14 @@ describe("inbox", () => {
     await shareFile(s.a, text("Chat Teil 1"), "text/plain");
     await shareFile(s.a, text("Chat Teil 2"), "text/plain");
     const r = await run(s.a, "inbox", { action: "list" });
-    expect(r.next).toContain(
+    expect(r.guidance).toContain(
       "2 files wait. Tell the user so, and look across them: files that look like one thing although they were shared apart (the same chat or post, the same people, the same day) may be worked through together. Name them and ask whether to merge them before filing any.",
     );
   });
 
   test("a single waiting file brings no hint about merging", async () => {
     await shareFile(s.a, text("Allein"), "text/plain");
-    expect((await run(s.a, "inbox", { action: "list" })).next.join()).not.toMatch(/merge/);
+    expect((await run(s.a, "inbox", { action: "list" })).guidance.join()).not.toMatch(/merge/);
   });
 
   test("a batch isn't cut at the fifth file", async () => {
@@ -609,7 +611,7 @@ describe("inbox", () => {
   test("done deletes a file with nothing to file; not the partner's; upload is gone", async () => {
     const one = await shareFile(s.a, text("eins"), "text/plain");
     await expect(run(s.b, "inbox", { action: "done", id: one.id })).rejects.toThrow(/No such file/);
-    expect(await run(s.a, "inbox", { action: "done", id: one.id })).toMatchObject({ done: true, next: [] });
+    expect(await run(s.a, "inbox", { action: "done", id: one.id })).toMatchObject({ done: true, guidance: [] });
     expect((await run(s.a, "inbox", { action: "list" })).files).toEqual([]);
     expect(await fileContent(s.a, one.id)).toBeNull();
     await expect(run(s.a, "inbox", { action: "done" })).rejects.toThrow(/id/);
@@ -626,7 +628,7 @@ test("record names the journal entries it filed, and that they are private", asy
     journal: [{ text: "Ich frage mich, ob ich den Job wechseln will." }],
   });
   expect(r.journal).toEqual([expect.objectContaining({ visibility: "private", url: expect.stringMatching(/^\/journal#journal-/) })]);
-  expect(r.next).toContain("The journal entry is private to the user: say so in the read-back.");
+  expect(r.guidance).toContain("The journal entry is private to the user: say so in the read-back.");
 });
 
 test("journal hands Claude the entries of a period to interpret, never to diagnose", async () => {
@@ -639,10 +641,10 @@ test("journal hands Claude the entries of a period to interpret, never to diagno
   });
   const r = await run(s.a, "journal", { from: "2026-10-01", to: "2026-10-31" });
   expect(r.entries.map((e: Json) => e.text)).toEqual(["Viel Stress im Job."]);
-  expect(r.next).toEqual([
+  expect(r.guidance).toEqual([
     "Interpret these entries for the user: the themes that come back, what changed over the period, and how the people and conversations they name tie in, quoting entries by their date. Reflect patterns; never diagnose or give health advice, and on heavy themes point gently to real help.",
   ]);
-  expect((await run(s.a, "journal", { from: "2026-01-01", to: "2026-01-31" })).next).toEqual([
+  expect((await run(s.a, "journal", { from: "2026-01-01", to: "2026-01-31" })).guidance).toEqual([
     "No journal entries in this period: say so, and offer to look at another one.",
   ]);
   expect((await run(s.b, "journal", { from: "2026-10-01", to: "2026-10-31" })).entries).toEqual([]);
@@ -686,7 +688,7 @@ describe("experiences over MCP", () => {
       series: { name: "Hundeschule mit Toffee", rhythmDays: 7 },
     });
     expect(r.experiences).toHaveLength(1);
-    expect(r.next.join(" ")).toContain("Hundeschule mit Toffee");
+    expect(r.guidance.join(" ")).toContain("Hundeschule mit Toffee");
   });
 
   test("experiences filters by kind and period and returns the kinds and series in use", async () => {
@@ -698,7 +700,7 @@ describe("experiences over MCP", () => {
     expect(r.experiences.map((e: Json) => e.title)).toEqual(["Wanda", "Beatsteaks"]);
     expect(r.kinds).toEqual(expect.arrayContaining(["Konzert", "Kurs"]));
     expect(r.series.map((x: Json) => x.name)).toEqual(["Hundeschule mit Toffee"]);
-    expect(r.next.join(" ")).toContain("dates");
+    expect(r.guidance.join(" ")).toContain("dates");
   });
 
   test("places finds a place by another name; correct renames, adds other names and merges", async () => {
@@ -732,7 +734,7 @@ describe("nested places over MCP", () => {
 
   test("places answers where we were with someone, and what is inside a place", async () => {
     const r = await met(s.a, { name: "Olympiahalle", in: "München" });
-    expect(r.next.join(" ")).toContain('Read back where "Olympiahalle" sits');
+    expect(r.guidance.join(" ")).toContain('Read back where "Olympiahalle" sits');
     const [oly] = (await run(s.a, "places", { person: s.anna })).places;
     expect(oly).toMatchObject({ name: "Olympiahalle", times: 1, last: today(), parents: [{ name: "München" }] });
     const muc = oly.parents[0].id;
@@ -815,7 +817,7 @@ describe("missed sessions over MCP", () => {
     vi.setSystemTime(new Date("2026-09-10T09:00:00Z"));
     try {
       const due = await run(s.a, "whats_due", {});
-      expect(due.next.join(" ")).toContain('Ask how "Hundeschule mit Toffee" on 2026-09-09 went');
+      expect(due.guidance.join(" ")).toContain('Ask how "Hundeschule mit Toffee" on 2026-09-09 went');
     } finally {
       vi.useRealTimers();
     }
@@ -843,7 +845,7 @@ describe("tools run in a book", () => {
   test("record with book Arbeit files there and says so", async () => {
     const r = await run(w.a, "record", ramble([{ name: "Jana" }], "Arbeit"));
     expect(r.book).toEqual({ id: w.work.bookId, name: "Arbeit" });
-    expect(r.next).toContain("Say that it went to the book Arbeit.");
+    expect(r.guidance).toContain("Say that it went to the book Arbeit.");
     const jana = (r.people as { id: string }[])[0].id;
     expect((await inBookOf(w.a, [jana]))?.bookId).toBe(w.work.bookId);
   });
@@ -857,7 +859,7 @@ describe("tools run in a book", () => {
     expect(r.parts).toEqual([{ book: { id: w.work.bookId, name: "Arbeit" }, id: w.lena2 }]);
     expect(JSON.stringify(r)).toContain("leads the launch");
     expect(JSON.stringify(r)).not.toContain("thinking about quitting");
-    expect(r.next).not.toContain("Say that it went to the book Arbeit.");
+    expect(r.guidance).not.toContain("Say that it went to the book Arbeit.");
   });
 
   test("find_person is one flat list, each with its book; Lena of two books asks whether she is the same", async () => {
@@ -867,11 +869,11 @@ describe("tools run in a book", () => {
       [w.lena2, "Arbeit", 1],
     ]);
     expect(r.people[0].context).toContain("in Unser Buch");
-    expect(r.next.join(" ")).toContain(`Ask the user whether Lena (Unser Buch) is the same person as Lena (Arbeit)`);
-    expect(r.next.join(" ")).toContain(`people (link: [${s.lena}, ${w.lena2}])`);
+    expect(r.guidance.join(" ")).toContain(`Ask the user whether Lena (Unser Buch) is the same person as Lena (Arbeit)`);
+    expect(r.guidance.join(" ")).toContain(`people (link: [${s.lena}, ${w.lena2}])`);
     const b = await toolByName("find_person")!.run(s.b, { name: "Lena" });
     expect((b.people as Json[]).map((p) => p.book.name)).toEqual(["Unser Buch"]);
-    expect((b.next as string[]).join(" ")).not.toContain("same person");
+    expect((b.guidance as string[]).join(" ")).not.toContain("same person");
   });
 
   test("people link makes Lena one entry with two parts; unlink splits her again; not_same stops the question", async () => {
@@ -884,7 +886,7 @@ describe("tools run in a book", () => {
     await run(w.a, "people", { unlink: w.lena2 });
     expect((await run(w.a, "people", {})).people.filter((p: Json) => p.name === "Lena")).toHaveLength(2);
     await run(w.a, "people", { not_same: [s.lena, w.lena2] });
-    expect((await run(w.a, "find_person", { name: "Lena" })).next.join(" ")).not.toContain("same person");
+    expect((await run(w.a, "find_person", { name: "Lena" })).guidance.join(" ")).not.toContain("same person");
     await expect(run(w.a, "people", { link: [s.lena, w.lena2], unlink: s.lena })).rejects.toThrow(/one of/);
   });
 
@@ -902,7 +904,7 @@ describe("tools run in a book", () => {
       const b = await run(w.a, "briefing", { personId: id });
       expect(b.parts.map((p: Json) => p.book.name)).toEqual(["Unser Buch", "Arbeit"]);
       expect(b.known.find((f: Json) => f.text === "leads the launch").book.name).toBe("Arbeit");
-      expect(b.next.join(" ")).toContain("Lena is in Unser Buch and Arbeit");
+      expect(b.guidance.join(" ")).toContain("Lena is in Unser Buch and Arbeit");
     }
   });
 
@@ -910,7 +912,7 @@ describe("tools run in a book", () => {
     await run(w.a, "people", { link: [s.lena, w.lena2] });
     const r = await run(w.a, "move", { people: [s.lena], to: "Arbeit" });
     expect(r.people[0].twin).toBe(w.lena2);
-    expect(r.next.join(" ")).toContain(`offer to merge them with correct (merge, id ${w.lena2}, drop ${r.people[0].id})`);
+    expect(r.guidance.join(" ")).toContain(`offer to merge them with correct (merge, id ${w.lena2}, drop ${r.people[0].id})`);
   });
 
   test("correct on an item takes the item's book", async () => {
@@ -936,7 +938,7 @@ describe("books and move", () => {
     ]);
     const made = await toolByName("books")!.run(s.a, { action: "create", name: "Arbeit" });
     expect(made.created).toEqual({ id: expect.any(String), name: "Arbeit" });
-    expect((made.next as string[]).join(" ")).toContain("name the book");
+    expect((made.guidance as string[]).join(" ")).toContain("name the book");
     await expect(toolByName("books")!.run(s.a, { action: "create" })).rejects.toThrow(/name/);
   });
 
@@ -946,7 +948,7 @@ describe("books and move", () => {
     const r = (await toolByName("move")!.run(w.a, { people: [s.lena], to: "Arbeit" })) as Json;
     expect(r.book).toEqual({ id: w.work.bookId, name: "Arbeit" });
     expect(r.people[0]).toMatchObject({ name: "Lena", remains: true, url: expect.stringContaining("/p/") });
-    expect((r.next as string[]).join(" ")).toContain("stays in the old book");
+    expect((r.guidance as string[]).join(" ")).toContain("stays in the old book");
     expect(toolByName("move")!.annotations.destructiveHint).toBe(true);
     await expect(toolByName("move")!.run(w.a, { to: "Arbeit" })).rejects.toThrow();
   });
@@ -955,7 +957,7 @@ describe("books and move", () => {
 describe("review fixes", () => {
   test("find_person's next looks across every book", async () => {
     const w = await seedWorkBook(s);
-    const find = async (name: string) => ((await toolByName("find_person")!.run(w.a, { name })).next as string[]).join(" ");
+    const find = async (name: string) => ((await toolByName("find_person")!.run(w.a, { name })).guidance as string[]).join(" ");
     expect(await find("Chefin")).not.toContain("No one");
     expect(await find("Anna")).not.toContain("No one");
     const lena = await find("Lena");
@@ -967,7 +969,7 @@ describe("review fixes", () => {
 
   test("a list tool says nothing is there only when no book has anything", async () => {
     const w = await seedWorkBook(s);
-    const next = ((await toolByName("search")!.run(w.a, { query: "launch" })).next as string[]).join(" ");
+    const next = ((await toolByName("search")!.run(w.a, { query: "launch" })).guidance as string[]).join(" ");
     expect(next).not.toContain("Nothing holds");
   });
 
@@ -982,7 +984,7 @@ describe("review fixes", () => {
     const w = await seedWorkBook(s);
     await remember(s.b, { visibility: "private", facts: [{ person: s.lena, text: "owes me a book", category: "other" }] });
     const r = await toolByName("move")!.run(w.a, { people: [s.lena], to: "Arbeit" });
-    expect(JSON.stringify(r.next)).not.toMatch(/private/i);
+    expect(JSON.stringify(r.guidance)).not.toMatch(/private/i);
     expect(JSON.stringify(toolByName("move")!.output.toJSONSchema())).not.toMatch(/another member/i);
   });
 });
@@ -991,7 +993,7 @@ test("books manages a book by its role", async () => {
   const books = (v: Seed["a"], args: object) => toolByName("books")!.run(v, args);
   const inv = await books(s.a, { action: "invite", book: "Unser Buch", role: "member" });
   expect((inv.invitation as { url: string }).url).toMatch(/^\/invite\/fbi_/);
-  expect((inv.next as string[]).join(" ")).toContain("works once");
+  expect((inv.guidance as string[]).join(" ")).toContain("works once");
   expect(((await books(s.a, { action: "invitations", book: "Unser Buch" })).invitations as unknown[]).length).toBe(1);
   await books(s.a, { action: "revoke", book: "Unser Buch", id: (inv.invitation as { id: string }).id });
   await books(s.b, { action: "rename", book: "Unser Buch", name: "Zuhause" });

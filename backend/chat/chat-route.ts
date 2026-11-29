@@ -59,7 +59,7 @@ export async function chatRoute(req: Request): Promise<Response> {
   if (!m) return json({ error: "not found", code: "not_found" }, 404);
   if (req.method !== "POST") return json({ error: "method not allowed" }, 405);
   if (req.headers.has("authorization")) return json({ error: "the chat is for the web app", code: "unauthorized" }, 401);
-  const v = await viewerFromRequest(req, "api");
+  const v = await viewerFromRequest(req);
   if (!v) return json({ error: "sign-in required", code: "unauthorized" }, 401);
   const bytes = await readCapped(req, 4 * MAX_TOTAL_CHARS);
   if (!bytes) return json({ error: "The conversation is too long", code: "invalid_request" }, 413);
@@ -96,7 +96,7 @@ export async function voiceRoute(req: Request): Promise<Response> {
   if (!t) return json({ error: "not found", code: "not_found" }, 404);
   if (req.method !== "POST") return json({ error: "method not allowed" }, 405);
   if (req.headers.has("authorization")) return json({ error: "the chat is for the web app", code: "unauthorized" }, 401);
-  const v = await viewerFromRequest(req, "api");
+  const v = await viewerFromRequest(req);
   if (!v) return json({ error: "sign-in required", code: "unauthorized" }, 401);
   const bytes = await readCapped(req, MAX_VOICE);
   if (!bytes) return json({ error: "The recording is too long", code: "voice_too_long" }, 413);

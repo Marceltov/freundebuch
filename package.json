@@ -22,18 +22,21 @@
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.3.0",
-    "@modelcontextprotocol/server": "2.3.1",
+    "@better-auth/oauth-provider": "1.7.23",
+    "@modelcontextprotocol/server": "2.4.0",
     "aws4fetch": "^1.0.20",
-    "better-sqlite3": "^13.0.3",
-    "kysely": "^0.29.6",
+    "better-auth": "1.7.23",
+    "better-sqlite3": "13.0.3",
+    "kysely": "0.29.8",
     "libheif-js": "^1.23.5",
     "lucide-react": "^1.49.0",
     "next": "16.4.3",
     "pino": "^10.3.1",
     "react": "19.2.8",
     "react-dom": "19.2.8",
+    "sesamcp": "https://github.com/Marceltov/sesamcp/releases/download/v0.2.0/sesamcp-0.2.0.tgz",
     "sharp": "^0.35.5",
-    "zod": "^4.6.5"
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@hey-api/openapi-ts": "0.99.0",

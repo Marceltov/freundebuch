@@ -5,8 +5,8 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { AuthError } from "../core/errors";
 import { cookie, sameOrigin, seeOther } from "../http/request";
 import type { Viewer } from "../core/types";
-import { apiResource, mcpResource } from "../core/urls";
 import { viewerById } from "../core/users";
+import { viewerFromToken } from "../oauth/auth";
 import { verify } from "./tokens";
 
 export const IDENTITY_COOKIE = "fb_identity";
@@ -23,33 +23,22 @@ export const bearerOf = (authorization: string | null): string => /^Bearer\s+(.+
 /** Whether the identity cookie's value is one we signed and hasn't expired. For the proxy, which can't ask the database. */
 export const identityOk = (value: string | undefined): boolean => !!value && verify("identity", value) !== null;
 
-// Where a request arrives. /mcp takes only a bearer access token for `${publicUrl}/mcp`. The API takes a bearer for
-// `${publicUrl}/api/v1`, or the identity cookie. A token is good only for the resource it was issued for (RFC 8707).
-export type Surface = "mcp" | "api";
-
-// The user id a request names, or undefined. An Authorization header decides alone: a bad bearer is not rescued by a
-// cookie. The cookie counts on a GET or HEAD, and on anything else only from this instance's own pages: SameSite=Lax keeps
-// it off cross-site subrequests, and the Origin check covers a cross-site form POST in a browser that would send it.
-function uidOf(req: Request, surface: Surface): string | undefined {
+/**
+ * The signed-in viewer of a request to the API, or null. An Authorization header decides alone, with an access token for
+ * `${publicUrl}/api/v1` (a token for /mcp isn't one, RFC 8707): a bad bearer is not rescued by a cookie. The cookie counts on a GET or
+ * HEAD, and on anything else only from this instance's own pages: SameSite=Lax keeps it off cross-site subrequests, and the Origin check
+ * covers a cross-site form POST in a browser that would send it. /mcp takes no cookie at all (mcp/mcp.ts).
+ */
+export async function viewerFromRequest(req: Request): Promise<Viewer | null> {
   const h = req.headers;
-  if (h.has("authorization")) {
-    const access = verify("access", bearerOf(h.get("authorization")));
-    return access && access.aud === (surface === "mcp" ? mcpResource(h) : apiResource(h)) ? access.uid : undefined;
-  }
-  if (surface === "mcp") return undefined;
-  if (!["GET", "HEAD"].includes(req.method) && !sameOrigin(h)) return undefined;
-  return verify("identity", cookie(h, IDENTITY_COOKIE) ?? "")?.uid;
+  if (h.has("authorization")) return viewerFromToken(req);
+  if (!["GET", "HEAD"].includes(req.method) && !sameOrigin(h)) return null;
+  return viewerFromCookie(cookie(h, IDENTITY_COOKIE));
 }
 
-/** The signed-in viewer on `surface`, or null: no valid cookie or token for it, or a user that no longer exists. */
-export async function viewerFromRequest(req: Request, surface: Surface): Promise<Viewer | null> {
-  const uid = uidOf(req, surface);
-  return typeof uid === "string" ? viewerById(uid) : null;
-}
-
-/** The signed-in viewer on `surface`; AuthError (401) when there is none. */
-export async function requireViewer(req: Request, surface: Surface): Promise<Viewer> {
-  const v = await viewerFromRequest(req, surface);
+/** The signed-in viewer of a request to the API; AuthError (401) when there is none. */
+export async function requireViewer(req: Request): Promise<Viewer> {
+  const v = await viewerFromRequest(req);
   if (!v) throw new AuthError();
   return v;
 }

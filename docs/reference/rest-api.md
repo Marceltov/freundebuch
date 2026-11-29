@@ -6,7 +6,7 @@ The MCP tools and the web app share the same domain functions, and they are avai
 
 Use one of:
 
-- an OAuth access token issued for the resource `${PUBLIC_URL}/api/v1` (tokens issued for `/mcp` are not accepted here, and the other way round), or
+- an OAuth access token issued for the resource `${PUBLIC_URL}/api/v1` (tokens issued for `/mcp` are not accepted here, and the other way round). A client registers for it with `resources: ["${PUBLIC_URL}/api/v1"]` at `/api/auth/oauth2/register`, or
 - from the instance's own pages, the sign-in cookie. Requests with the cookie must send a matching `Origin` header.
 
 ## OpenAPI

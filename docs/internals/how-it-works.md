@@ -15,13 +15,13 @@ flowchart LR
   authentik["authentik"] -. "OIDC sign-in" .- pages
 ```
 
-The domain returns plain data. Over MCP and in the in-app chat, the tool layer (`backend/mcp/tools.ts`) adds `next` to every result: what Claude should do now, worked out from what the call did ([ADR 0010](../adr/0010-tool-results-tell-claude-what-to-do-next.md)).
+The domain returns plain data. Over MCP and in the in-app chat, the tool layer (`backend/mcp/tools.ts`) adds `guidance` to every result: what Claude should do now, worked out from what the call did ([ADR 0010](../adr/0010-tool-results-tell-claude-what-to-do-next.md)).
 
 ## Sign-in
 
 - **Pages** use a sign-in cookie set after the authentik (OIDC) sign-in.
 - **Claude** connects through freundebuch's own OAuth server: dynamic client registration, PKCE, and the authorize step is that same authentik sign-in.
-- Tokens are stateless HMAC-signed values tied to one surface: an MCP token doesn't work on REST, a REST token doesn't work on MCP, and the browser cookie never works on MCP.
+- Access tokens are short-lived JWTs of Sesamcp's OAuth server ([ADR 0031](../adr/0031-mcp-sign-in-through-sesamcp.md)), tied to one surface: an MCP token doesn't work on REST, a REST token doesn't work on MCP, and the browser cookie never works on MCP.
 
 ## Books and the data layer
 

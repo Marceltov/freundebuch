@@ -6,9 +6,9 @@ import { healthRoute, setDbProbe } from "./http/health";
 
 export { healthRoute };
 export { invitationFor, listInvitations, openInvitations } from "./people/invitations";
-export { IDENTITY_COOKIE, identityOk, logoutRoute, requireViewer, type Surface, viewerFromCookie, viewerFromRequest } from "./auth/session";
+export { IDENTITY_COOKIE, identityOk, logoutRoute, requireViewer, viewerFromCookie, viewerFromRequest } from "./auth/session";
 export { oidcCallbackRoute, oidcStartRoute } from "./oidc/routes";
-export { authServerRoute, checkAuthorize, metadataPreflight, protectedResourceRoute, registerPreflight, registerRoute, tokenRoute } from "./oauth/routes";
+export { authRoute, authServerRoute, checkAuthorize, metadataPreflight, protectedResourceRoute } from "./oauth/routes";
 export { dispatch } from "./http/api";
 export { mcpRoute } from "./mcp/mcp";
 export { chatEnabled, chatRoute, voiceEnabled, voiceRoute } from "./chat/chat-route";

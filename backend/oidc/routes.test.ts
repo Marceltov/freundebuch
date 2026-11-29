@@ -1,13 +1,14 @@
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { IDENTITY_COOKIE, viewerFromRequest } from "../auth/session";
-import { resetTokensForTests, sign, verify } from "../auth/tokens";
+import { sign, verify } from "../auth/tokens";
 import { userFromOidc } from "../core/users";
 import { invite } from "../people/invitations";
 import { resetDbForTests, unchecked } from "../db/testing";
 import { resetRateLimitsForTests } from "../chat/limits";
 import { logTo } from "../core/log";
-import { registerRoute } from "../oauth/routes";
+import { authorize, exchange } from "../testing/oauth";
+import { mcpRoute } from "../mcp/mcp";
 import { resetSecretForTests } from "../core/secret";
 import { resetDiscoveryForTests } from "./flow";
 import { oidcCallbackRoute, oidcStartRoute } from "./routes";
@@ -17,7 +18,6 @@ const H = { host: "localhost:3000" };
 const ISS = "https://idp.example";
 const META = { issuer: ISS, authorization_endpoint: `${ISS}/authorize`, token_endpoint: `${ISS}/token` };
 const CB = "https://claude.ai/api/mcp/auth_callback";
-const CHALLENGE = "a".repeat(43);
 
 // The stub issuer signs whoever `person` names into an id_token carrying the nonce of the last start.
 let person: Record<string, unknown>;
@@ -34,6 +34,7 @@ const stubImpl: typeof fetch = async (url) => {
 const fetchStub = vi.fn<typeof fetch>(stubImpl);
 
 beforeEach(async () => {
+  vi.stubEnv("PUBLIC_URL", BASE);
   vi.stubEnv("FREUNDEBUCH_SECRET", "test-secret-".padEnd(32, "x"));
   vi.stubEnv("FREUNDEBUCH_OIDC_ISSUER", ISS);
   vi.stubEnv("FREUNDEBUCH_OIDC_CLIENT_ID", "id");
@@ -45,7 +46,6 @@ beforeEach(async () => {
   resetSecretForTests();
   await resetDbForTests();
   resetRateLimitsForTests();
-  resetTokensForTests();
   resetDiscoveryForTests();
   lines = [];
   restore = logTo((l) => void lines.push(l));
@@ -97,17 +97,9 @@ async function start(query: string | Record<string, string> = "next=/p/x") {
   if (loc) lastNonce = loc.searchParams.get("nonce") ?? "";
   return { res, loc, cookie, state: loc?.searchParams.get("state") ?? "" };
 }
-// A registered client's checked authorize fields.
-async function mcpFields(extra: Record<string, string> = {}): Promise<Record<string, string>> {
-  const reg = await registerRoute(
-    new Request(`${BASE}/oauth/register`, {
-      method: "POST",
-      headers: { ...H, "content-type": "application/json" },
-      body: JSON.stringify({ redirect_uris: [CB] }),
-    }),
-  );
-  const client_id = (await reg.json()).client_id;
-  return { response_type: "code", client_id, redirect_uri: CB, code_challenge: CHALLENGE, code_challenge_method: "S256", ...extra };
+// What the authorize page of a registered client posts.
+async function mcpFields(): Promise<Record<string, string>> {
+  return { oauth_query: (await authorize()).query };
 }
 const callback = (query: string, cookie?: string) => oidcCallbackRoute(get(`/api/oidc/callback?${query}`, cookie && `fb_oidc=${cookie}`));
 const failed = (res: Response) => {
@@ -176,11 +168,11 @@ describe("start", () => {
   });
 
   test("a same-origin MCP POST keeps only the checked fields and goes to the provider", async () => {
-    const fields = await mcpFields({ state: "s1" });
+    const fields = await mcpFields();
     const { res, loc, cookie } = await start({ ...fields, extra: "x", next: "/p/x" });
     expect(res.status).toBe(303);
     expect(loc!.origin + loc!.pathname).toBe(META.authorization_endpoint);
-    expect(verify("oidc", cookie)!.authorize).toEqual(fields);
+    expect(verify("oidc", cookie)!.authorize).toBe(fields.oauth_query);
   });
 
   const refused = (res: Response, status: number) => {
@@ -199,12 +191,12 @@ describe("start", () => {
 
   test("a GET carrying MCP authorize fields is refused, even valid ones", async () => {
     refused(await oidcStartRoute(get(`/api/oidc/start?${new URLSearchParams(await mcpFields())}`)), 400);
-    for (const k of ["client_id", "redirect_uri", "code_challenge", "response_type", "state"])
+    for (const k of ["oauth_query", "client_id", "redirect_uri", "code_challenge", "response_type", "state"])
       refused(await oidcStartRoute(get(`/api/oidc/start?${k}=x`)), 400);
   });
 
   test("an MCP POST that doesn't check out never reaches the provider", async () => {
-    refused(await postStart({ client_id: "forged", redirect_uri: CB }), 400);
+    refused(await postStart({ oauth_query: "client_id=forged&sig=x" }), 400);
     refused(await postStart({}), 400);
   });
 
@@ -226,7 +218,7 @@ describe("callback", () => {
     const [user] = await users();
     expect(user).toMatchObject({ oidc_sub: "ann-sub", name: "Ann", email: "ann@x.com" });
     expect(verify("identity", valueOf(id)!)).toMatchObject({ uid: user.id });
-    expect((await viewerFromRequest(get("/", `fb_identity=${valueOf(id)}`), "api"))?.userId).toBe(user.id);
+    expect((await viewerFromRequest(get("/", `fb_identity=${valueOf(id)}`)))?.userId).toBe(user.id);
     expect(setCookie(res, "fb_oidc")).toMatch(/^fb_oidc=; Path=\/api\/oidc; Max-Age=0/);
     const body = new URLSearchParams(String(fetchStub.mock.calls.find(([u]) => String(u) === META.token_endpoint)![1]!.body));
     expect(body.get("code")).toBe("c");
@@ -253,14 +245,21 @@ describe("callback", () => {
     expect(setCookie(res, "fb_oidc")).toMatch(/; Secure$/);
   });
 
-  test("an MCP sign-in goes back to the client with a code carrying the user", async () => {
-    const s = await start(await mcpFields({ state: "s1" }));
+  test("an MCP sign-in goes back to the client with a code for that user", async () => {
+    const a = await authorize();
+    const s = await start({ oauth_query: a.query });
+    lines = [];
     const res = await callback(`code=c&state=${s.state}`, s.cookie);
     const loc = new URL(res.headers.get("location")!);
     expect(loc.origin + loc.pathname).toBe(CB);
-    expect(loc.searchParams.get("state")).toBe("s1");
+    expect(loc.searchParams.get("state")).toBe("a b&c");
     const [user] = await users();
-    expect(verify("code", loc.searchParams.get("code")!)!.uid).toBe(user.id);
+    const t = await (await exchange({ ...a, code: loc.searchParams.get("code")! })).json();
+    expect(JSON.parse(Buffer.from(t.access_token.split(".")[1], "base64url").toString()).sub).toBe(user.id);
+    expect(
+      (await mcpRoute(new Request(`${BASE}/mcp`, { method: "POST", headers: { authorization: `Bearer ${t.access_token}` }, body: "{}" }))).status,
+    ).not.toBe(401);
+    expect(res.headers.getSetCookie().some((c) => c.includes("session"))).toBe(false);
     expect(setCookie(res, IDENTITY_COOKIE)).toBeUndefined();
     expect(setCookie(res, "fb_oidc")).toMatch(/Max-Age=0/);
     expect(entries().map(({ component, msg }) => ({ component, msg }))).toEqual([
@@ -269,11 +268,20 @@ describe("callback", () => {
     ]);
   });
 
+  test("a request that no longer stands when the sign-in is done gives no code", async () => {
+    const s = await start(await mcpFields());
+    const flight = verify("oidc", s.cookie)!;
+    const changed = sign("oidc", { ...flight, authorize: flight.authorize!.replace("state=a", "state=b") });
+    const res = await callback(`code=c&state=${s.state}`, changed);
+    expect(res.headers.get("location")).toBe("/oauth/authorize?error=expired");
+    expect(setCookie(res, "fb_oidc")).toMatch(/Max-Age=0/);
+  });
+
   test("a failed MCP sign-in goes back to the authorize page", async () => {
     const fields = await mcpFields();
     const s = await start(fields);
     const res = await callback(`error=access_denied&state=${s.state}`, s.cookie);
-    expect(res.headers.get("location")).toBe(`/oauth/authorize?${new URLSearchParams(fields)}&error=sign_in_failed`);
+    expect(res.headers.get("location")).toBe(`/oauth/authorize?${fields.oauth_query}&error=sign_in_failed`);
   });
 
   test("not invited goes back to the authorize page with not_invited, and no code", async () => {
@@ -281,7 +289,7 @@ describe("callback", () => {
     const fields = await mcpFields();
     const s = await start(fields);
     const res = await callback(`code=c&state=${s.state}`, s.cookie);
-    expect(res.headers.get("location")).toBe(`/oauth/authorize?${new URLSearchParams(fields)}&error=not_invited`);
+    expect(res.headers.get("location")).toBe(`/oauth/authorize?${fields.oauth_query}&error=not_invited`);
     expect((await users()).map((u) => u.oidc_sub)).toEqual(["owner"]);
   });
 

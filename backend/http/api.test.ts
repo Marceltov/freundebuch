@@ -1,3 +1,4 @@
+import { accessToken } from "../testing/oauth";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { IDENTITY_COOKIE } from "../auth/session";
 import { sign } from "../auth/tokens";
@@ -773,11 +774,14 @@ describe("todoist", () => {
   });
 
   test("an /mcp token does not open it", async () => {
-    const mcp = sign("access", { aud: `${BASE}/mcp`, uid: s.a.userId });
+    vi.stubEnv("PUBLIC_URL", BASE);
+    const mcp = await accessToken(`${BASE}/mcp`, s.a.userId);
+
     const res = await dispatch(new Request(`${BASE}/api/v1/me/todoist`, { headers: { host: "localhost:3000", authorization: `Bearer ${mcp}` } }), [
       "me",
       "todoist",
     ]);
     expect(res.status).toBe(401);
+    vi.unstubAllEnvs();
   });
 });

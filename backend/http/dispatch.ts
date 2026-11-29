@@ -150,7 +150,7 @@ export function createDispatcher(ops: AnyOp[], prefix: string): (req: Request, s
     let reply: AnyReply;
     try {
       // Who is asking comes first: a stranger learns nothing, not even that their parameters are wrong.
-      const signedIn = await requireViewer(req, "api");
+      const signedIn = await requireViewer(req);
       const viewer = entry.allBooks ? signedIn : await inBookOfRequest(signedIn, m.params, queryOf(req).book);
       let query: Record<string, unknown> = {};
       if (entry.query) {

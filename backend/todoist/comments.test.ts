@@ -201,8 +201,8 @@ test("a comment written before comments were read comes in once, by the one full
 test("the inbox tells Claude to propose what a Todoist comment means", async () => {
   note("ta", { id: "n1", item_id: "t1", content: "Sie haben eins" });
   await syncUser(s.a.userId, NOW, fetchFn);
-  const out = (await toolByName("inbox")!.run(s.a, { action: "list" })) as { next: string[] };
-  expect(out.next.join("\n")).toContain(
+  const out = (await toolByName("inbox")!.run(s.a, { action: "list" })) as { guidance: string[] };
+  expect(out.guidance.join("\n")).toContain(
     `This came as a comment the user left on the Todoist task "Frag Anna nach der Haussuche" (situation), about Anna (person id ${s.anna}). Propose from what it says: a contact or news → file it with record (that settles the task); only a note → file that and leave the task open; nothing came of it → inbox done.`,
   );
 });

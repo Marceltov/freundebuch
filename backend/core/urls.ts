@@ -1,4 +1,4 @@
-// URLs the backend hands out: the public base, the two OAuth resources, and where to go after signing in.
+// URLs the backend hands out: the public base, the MCP address, and where to go after signing in.
 import { config } from "./config";
 
 // Absolute base URL: PUBLIC_URL, else derived from the request. X-Forwarded-* only behind a trusted proxy, like clientIp():
@@ -50,7 +50,5 @@ export function absoluteUrls<T>(base: string, body: T): T {
 // protocol-relative (browsers read "\" as "/"), and browsers drop tabs and newlines, so "/\t/x" is "//x".
 export const safeNext = (v: unknown): string => (typeof v === "string" && /^\/(?![/\\])[^\\\x00-\x1f\x7f]*$/.test(v) ? v : "/");
 
-// The OAuth resources (RFC 8707) an access token may be for: the MCP endpoint, and the REST API for scripts.
+/** The address of the MCP endpoint, for people to copy. */
 export const mcpResource = (h: Headers) => `${publicUrl(h)}/mcp`;
-export const apiResource = (h: Headers) => `${publicUrl(h)}${API_PREFIX}`;
-export const resources = (h: Headers): string[] => [mcpResource(h), apiResource(h)];

@@ -34,7 +34,7 @@ export const sharingEnabled = (): boolean => fileModel() !== null;
 async function viewerOf(req: Request): Promise<Viewer | null> {
   const bearer = bearerOf(req.headers.get("authorization"));
   if (bearer.startsWith("fbs_")) return viewerFromShareKey(bearer);
-  return viewerFromRequest(req, "api");
+  return viewerFromRequest(req);
 }
 
 /** The shared file and the type it was sent as: the form field `file` (or `image`, as older share pages send it), else the body. */
@@ -91,7 +91,7 @@ export async function shareRoute(req: Request): Promise<Response> {
 }
 
 export async function fileRoute(req: Request, id: string): Promise<Response> {
-  const v = await viewerFromRequest(req, "api");
+  const v = await viewerFromRequest(req);
   if (!v) return json({ error: "sign-in required", code: "unauthorized" }, 401);
   const img = await fileContent(v, id);
   if (!img) return json({ error: "not found", code: "not_found" }, 404);

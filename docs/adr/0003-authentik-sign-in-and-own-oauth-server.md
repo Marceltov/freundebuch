@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: accepted, the OAuth server replaced by [ADR 0031](0031-mcp-sign-in-through-sesamcp.md)
 date: 2026-10-23
 decision-makers: Marcel Bruckner
 ---

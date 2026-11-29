@@ -44,6 +44,7 @@ export const en: Copy = {
   connectClient: "Connect {client}",
   connectRedirect: "After signing in you go back to {host}.",
   unknownClient: "Unknown client. Connect freundebuch again in your MCP client.",
+  connectExpired: "This request has expired. Start again in your MCP client.",
   badRedirectUri: "The client didn't register this return address.",
 
   home: "Start",

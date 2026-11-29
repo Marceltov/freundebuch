@@ -1,215 +1,131 @@
-// freundebuch as its own OAuth 2.1 authorization server for /mcp (and /api/v1): metadata (RFC 9728, RFC 8414), dynamic
-// client registration (RFC 7591), the authorize step, which is a sign-in through authentik (oidc/routes.ts), and the token
-// endpoint (authorization code with PKCE S256, rotating refresh tokens). Everything is a signed token (../auth/tokens), so
-// there is nothing to store (ADR 0003).
-import { createHash } from "node:crypto";
-import { cid, newJti, sign, spendOnce, TTL, verify } from "../auth/tokens";
-import { parseForm, readCapped, seeOther } from "../http/request";
+// What freundebuch adds around the OAuth server (auth.ts): the discovery documents, the few of its routes a client may reach, the check of
+// the authorize page's request, and its answer once the person has signed in at authentik. Without PUBLIC_URL everything here is 404.
+import { oauthProviderAuthServerMetadata, verifyOAuthQueryParams } from "@better-auth/oauth-provider";
+import { makeSignature } from "better-auth/crypto";
 import { logger } from "../core/log";
-import { mcpResource, publicUrl, resources } from "../core/urls";
+import { readCapped, seeOther } from "../http/request";
+import { endOld, oauth, type Auth } from "./auth";
 
 const log = logger("oauth");
-
-// Browser-based MCP clients call the metadata, register and token endpoints cross-origin. None of them
-// reads a cookie, so any origin may.
+// Browser-based MCP clients call these cross-origin. None of them reads a cookie, so any origin may.
 const cors = { "Access-Control-Allow-Origin": "*" };
-const noStore = { ...cors, "Cache-Control": "no-store" };
-const oauthError = (error: string, status = 400) => Response.json({ error }, { status, headers: noStore });
+const notFound = () => new Response("not found", { status: 404 });
+// What the metadata names but freundebuch doesn't serve: introspection needs a confidential client, which no MCP client is.
+const UNSERVED = ["introspection_endpoint", "introspection_endpoint_auth_methods_supported", "introspection_endpoint_auth_signing_alg_values_supported"];
 
-// OPTIONS for the metadata documents and /oauth/register. /oauth/token takes a plain form POST, which needs no preflight.
-const preflight = (method: string) => (): Response =>
+const preflight = (methods: string) =>
   new Response(null, {
     status: 204,
-    headers: { ...cors, "Access-Control-Allow-Methods": method, "Access-Control-Allow-Headers": "content-type, mcp-protocol-version" },
+    headers: { ...cors, "Access-Control-Allow-Methods": methods, "Access-Control-Allow-Headers": "authorization, content-type, mcp-protocol-version" },
   });
-export const metadataPreflight = preflight("GET");
-export const registerPreflight = preflight("POST");
+export const metadataPreflight = (): Response => preflight("GET");
 
-export function protectedResourceRoute(req: Request): Response {
-  const body = { resource: mcpResource(req.headers), authorization_servers: [publicUrl(req.headers)], bearer_methods_supported: ["header"] };
-  return Response.json(body, { headers: cors });
+/** RFC 9728: /mcp, whose tokens the OAuth server issues. */
+export async function protectedResourceRoute(): Promise<Response> {
+  const o = await oauth();
+  if (!o) return notFound();
+  const body = { resource: `${o.base}/mcp`, authorization_servers: [`${o.base}/api/auth`], bearer_methods_supported: ["header"] };
+  return Response.json({ ...body, scopes_supported: ["openid", "offline_access"] }, { headers: cors });
 }
 
-export function authServerRoute(req: Request): Response {
-  const base = publicUrl(req.headers);
-  return Response.json(
-    {
-      issuer: base,
-      authorization_endpoint: `${base}/oauth/authorize`,
-      token_endpoint: `${base}/oauth/token`,
-      registration_endpoint: `${base}/oauth/register`,
-      response_types_supported: ["code"],
-      grant_types_supported: ["authorization_code", "refresh_token"],
-      code_challenge_methods_supported: ["S256"],
-      token_endpoint_auth_methods_supported: ["none"],
-      authorization_response_iss_parameter_supported: true,
-    },
-    { headers: cors },
-  );
+/** RFC 8414, at /.well-known/oauth-authorization-server and below it the issuer's path (/api/auth). */
+export async function authServerRoute(req: Request): Promise<Response> {
+  const o = await oauth();
+  if (!o) return notFound();
+  const res = await oauthProviderAuthServerMetadata(o.auth)(req);
+  const body = (await res.json()) as Record<string, unknown>;
+  for (const k of UNSERVED) delete body[k];
+  return Response.json(body, { status: res.status, headers: cors });
 }
 
-// https anywhere, plain http only on loopback (native and CLI clients). No fragment, even an empty one.
-// Also the rule for the OIDC provider's issuer and endpoints (oidc/flow.ts).
-export function redirectUriOk(u: unknown): u is string {
-  if (typeof u !== "string" || u.length > 512 || u.includes("#") || !URL.canParse(u)) return false;
-  const { protocol, hostname } = new URL(u);
-  return protocol === "https:" || (protocol === "http:" && (hostname === "localhost" || hostname === "127.0.0.1"));
+const OPEN = /^\/api\/auth\/(oauth2\/(authorize|token|register|revoke)|jwks)$/;
+const MAX_BODY = 16 * 1024;
+
+/** /api/auth/*: the steps an MCP client passes through. Better Auth's other routes (sessions, sign-in, consent) are 404. */
+export async function authRoute(req: Request): Promise<Response> {
+  const path = new URL(req.url).pathname;
+  const o = OPEN.test(path) ? await oauth() : undefined;
+  if (!o) return notFound();
+  const cross = !path.endsWith("/authorize");
+  if (req.method === "OPTIONS") return cross ? preflight("GET, POST") : notFound();
+  let pass = req;
+  if (req.method === "POST") {
+    const body = await readCapped(req, MAX_BODY);
+    if (!body) return Response.json({ error: "invalid_request" }, { status: 413, headers: cors });
+    if (path.endsWith("/register") && !registrable(body)) return Response.json({ error: "invalid_client_metadata" }, { status: 400, headers: cors });
+    pass = new Request(req.url, { method: "POST", headers: req.headers, body: body as BodyInit });
+  }
+  if (path.endsWith("/token")) await endOld(o.auth);
+  const res = await o.auth.handler(pass);
+  if (!cross) return res;
+  const out = new Response(res.body, res);
+  out.headers.set("Access-Control-Allow-Origin", "*");
+  return out;
 }
 
-export async function registerRoute(req: Request): Promise<Response> {
-  const bytes = await readCapped(req, 16 * 1024);
-  let body: { client_name?: unknown; redirect_uris?: unknown } | null = null;
+const printable = (s: string) => s.length <= 100 && !/[\p{Cc}\p{Cf}]/u.test(s);
+
+// The name is shown on the authorize page: no control or format characters (a bidi override could disguise it). A registration is a row
+// anyone can make, so it stays small.
+function registrable(bytes: Uint8Array): boolean {
   try {
-    if (bytes) body = JSON.parse(new TextDecoder().decode(bytes));
-  } catch {}
-  if (!body || typeof body !== "object" || Array.isArray(body)) return oauthError("invalid_client_metadata");
-  const { client_name, redirect_uris } = body;
-  if (!Array.isArray(redirect_uris) || redirect_uris.length < 1 || redirect_uris.length > 5 || !redirect_uris.every(redirectUriOk))
-    return oauthError("invalid_redirect_uri");
-  // The name is shown on the authorize page: no control or format characters (a bidi override could disguise it).
-  if (client_name !== undefined && (typeof client_name !== "string" || client_name.length > 100 || /[\p{Cc}\p{Cf}]/u.test(client_name)))
-    return oauthError("invalid_client_metadata");
-  // Only these two fields are signed into the client_id; anything else the client sent is dropped.
-  const client = client_name === undefined ? { redirect_uris } : { client_name, redirect_uris };
-  const client_id = sign("client", client);
-  return Response.json(
-    { client_id, ...client, token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] },
-    { status: 201, headers: noStore },
-  );
+    const body = JSON.parse(new TextDecoder().decode(bytes));
+    const uris: unknown = body.redirect_uris;
+    const named = body.client_name === undefined || (typeof body.client_name === "string" && printable(body.client_name));
+    return named && Array.isArray(uris) && uris.length > 0 && uris.length <= 5 && uris.every((u) => typeof u === "string" && u.length <= 512);
+  } catch {
+    return false;
+  }
 }
 
-// `reason` is for the page to word (in German); nothing here is shown as it is.
+/** The authorize request as the page shows it. `reason` is for the page to word; nothing here is shown as it is. */
 export type Checked =
-  | { kind: "page"; clientName: string; redirectHost: string; fields: Record<string, string> }
-  | { kind: "redirect"; location: string }
-  | { kind: "error"; reason: "unknown_client" | "bad_redirect_uri" };
+  { kind: "page"; clientName: string; redirectHost: string; query: string } | { kind: "error"; reason: "unknown_client" | "bad_redirect_uri" | "expired" };
 
-const CHALLENGE_RE = /^[A-Za-z0-9_-]{43}$/; // base64url of a SHA-256
+// The request the OAuth server signed for the page (without the page's own parameters), or null when it isn't one, was changed or is
+// older than 10 minutes.
+async function signedQuery(auth: Auth, params: URLSearchParams): Promise<string | null> {
+  if (!params.has("sig")) return null;
+  const q = new URLSearchParams(params);
+  for (const own of ["error", "retry"]) q.delete(own);
+  const s = q.toString();
+  return (await verifyOAuthQueryParams(s, (await auth.$context).secret)) ? s : null;
+}
 
-// The authorize request, for the page (GET) and the sign-in's POST alike. Until client_id and redirect_uri
-// check out, nothing redirects: an unchecked redirect_uri would make this an open redirector.
-export function checkAuthorize(params: URLSearchParams, h: Headers): Checked {
-  // A repeated parameter counts as missing (RFC 6749 3.1).
-  const one = (k: string) => {
-    const v = params.getAll(k);
-    return v.length === 1 ? v[0] : undefined;
-  };
-  const clientId = one("client_id") ?? "";
-  const client = verify("client", clientId);
-  if (!client) return { kind: "error", reason: "unknown_client" };
-  const redirectUri = one("redirect_uri");
-  if (redirectUri === undefined || !client.redirect_uris.includes(redirectUri)) return { kind: "error", reason: "bad_redirect_uri" };
-
-  const state = one("state");
-  const fail = (error: string) => {
-    const to = new URL(redirectUri);
-    to.searchParams.set("error", error);
-    if (state !== undefined) to.searchParams.set("state", state);
-    to.searchParams.set("iss", publicUrl(h));
-    return { kind: "redirect" as const, location: to.href };
-  };
-  if (one("response_type") !== "code") return fail("unsupported_response_type");
-  const challenge = one("code_challenge");
-  if (one("code_challenge_method") !== "S256" || challenge === undefined || !CHALLENGE_RE.test(challenge)) return fail("invalid_request");
-  // RFC 8707: the MCP endpoint or the REST API; none means the MCP endpoint.
-  const resource = one("resource");
-  if (params.has("resource") && (resource === undefined || !resources(h).includes(resource))) return fail("invalid_target");
-
-  // Exactly the parameters the POST needs back, never whatever else the URL carried.
-  const fields: Record<string, string> = {
-    response_type: "code",
-    client_id: clientId,
-    redirect_uri: redirectUri,
-    code_challenge: challenge,
-    code_challenge_method: "S256",
-  };
-  if (state !== undefined) fields.state = state;
-  if (resource !== undefined) fields.resource = resource;
-  return { kind: "page", clientName: client.client_name || new URL(redirectUri).host, redirectHost: new URL(redirectUri).host, fields };
+/** For the page (GET) and the sign-in's POST alike. The client's name is its own claim. */
+export async function checkAuthorize(params: URLSearchParams): Promise<Checked> {
+  const o = await oauth();
+  const query = o ? await signedQuery(o.auth, params) : null;
+  if (!o || !query) {
+    const error = params.get("error") ?? "";
+    if (/client/.test(error)) return { kind: "error", reason: "unknown_client" };
+    return { kind: "error", reason: /redirect/.test(error) ? "bad_redirect_uri" : "expired" };
+  }
+  const signed = new URLSearchParams(query);
+  const client = await o.auth.api.getOAuthClientPublicPrelogin({ body: { client_id: signed.get("client_id") ?? "", oauth_query: query } }).catch(() => null);
+  const redirect = signed.get("redirect_uri") ?? "";
+  if (!client || !URL.canParse(redirect)) return { kind: "error", reason: "unknown_client" };
+  const redirectHost = new URL(redirect).host;
+  const name = client.client_name;
+  return { kind: "page", clientName: typeof name === "string" && name && printable(name) ? name : redirectHost, redirectHost, query };
 }
 
 /**
- * How long one OAuth grant (a connected Claude app or API client) lasts: its refresh chain ends this long after the sign-in, so a
- * connector doesn't need a weekly sign-in like the browser's identity cookie (7 days). Revoking one means rotating FREUNDEBUCH_SECRET.
+ * Back to the client with a code, after the sign-in of user `uid`, or null when the request has expired meanwhile. The sign-in is the
+ * consent: a session of this user answers the OAuth server's consent step and is never sent to the browser. `query` comes from checkAuthorize.
  */
-export const GRANT_TTL = 90 * 24 * 3600;
-
-// Back to the client with a code, after the sign-in of user `uid`. `fields` must come from checkAuthorize, never from a request.
-export function issueCode(fields: Record<string, string>, h: Headers, uid: string): Response {
-  const code = sign("code", {
-    cid: cid(fields.client_id),
-    redirect_uri: fields.redirect_uri,
-    code_challenge: fields.code_challenge,
-    resource: fields.resource ?? mcpResource(h),
-    jti: newJti(),
-    uid,
-    until: Math.floor(Date.now() / 1000) + GRANT_TTL,
-  });
-  const to = new URL(fields.redirect_uri);
-  to.searchParams.set("code", code);
-  if (fields.state !== undefined) to.searchParams.set("state", fields.state);
-  to.searchParams.set("iss", publicUrl(h));
-  return seeOther(to.href);
-}
-
-// The user goes from the code into both tokens, and from each refresh token into the next; the grant's `until` goes into
-// each refresh token, so the chain ends GRANT_TTL after the sign-in that started it.
-function issue(clientHash: string, aud: string, uid: string, until: number): Response {
-  return Response.json(
-    {
-      access_token: sign("access", { aud, uid }),
-      token_type: "Bearer",
-      expires_in: TTL.access,
-      refresh_token: sign("refresh", { cid: clientHash, aud, jti: newJti(), uid, until }),
-    },
-    { headers: noStore },
-  );
-}
-
-const refusedRefresh = (reason: string) => {
-  log.warn({ reason }, "refresh refused");
-  return oauthError("invalid_grant");
-};
-
-// POST /oauth/token. Every check runs before the code or refresh token is spent, so a failed attempt
-// (a wrong verifier from someone who intercepted the code) can't burn the legitimate client's grant.
-export async function tokenRoute(req: Request): Promise<Response> {
-  const bytes = await readCapped(req, 16 * 1024);
-  const form = bytes ? await parseForm(bytes, req.headers).catch(() => null) : null;
-  const get = (k: string) => {
-    const v = form?.getAll(k) ?? [];
-    return v.length === 1 && typeof v[0] === "string" ? v[0] : undefined;
-  };
-  const grant = get("grant_type");
-  const clientId = get("client_id");
-  const resource = get("resource");
-
-  if (grant === "authorization_code") {
-    const [code, redirectUri, verifier] = [get("code"), get("redirect_uri"), get("code_verifier")];
-    if (!code || !clientId || !redirectUri || !verifier) return oauthError("invalid_request");
-    const c = verify("code", code);
-    if (!c) return oauthError("invalid_grant");
-    if (!verify("client", clientId)) return oauthError("invalid_client");
-    if (c.cid !== cid(clientId) || c.redirect_uri !== redirectUri) return oauthError("invalid_grant");
-    if (createHash("sha256").update(verifier).digest("base64url") !== c.code_challenge) return oauthError("invalid_grant");
-    if (resource !== undefined && resource !== c.resource) return oauthError("invalid_grant");
-    if (!spendOnce(c.jti, c.exp!)) return oauthError("invalid_grant");
-    return issue(c.cid, c.resource, c.uid, c.until);
+export async function grant(query: string, uid: string): Promise<Response | null> {
+  const o = await oauth();
+  if (!o) return null;
+  const { adapter, internalAdapter, authCookies, secret } = await o.auth.$context;
+  if (!(await internalAdapter.findUserById(uid))) {
+    const data = { id: uid, email: `${uid}@user.invalid`, name: "", emailVerified: false, createdAt: new Date(), updatedAt: new Date() };
+    await adapter.create({ model: "user", data, forceAllowId: true });
   }
-
-  if (grant === "refresh_token") {
-    const refresh = get("refresh_token");
-    if (!refresh || !clientId) return oauthError("invalid_request");
-    // The grant first: after a rotated secret both fail, and invalid_grant tells the client to sign in again.
-    const r = verify("refresh", refresh);
-    if (!r) return oauthError("invalid_grant");
-    if (!verify("client", clientId)) return oauthError("invalid_client");
-    if (r.cid !== cid(clientId)) return oauthError("invalid_grant");
-    if (resource !== undefined && resource !== r.aud) return oauthError("invalid_grant");
-    if (!(Date.now() <= r.until * 1000)) return refusedRefresh("sign-in past its lifetime");
-    if (!spendOnce(r.jti, r.exp!)) return oauthError("invalid_grant");
-    return issue(r.cid, r.aud, r.uid, r.until);
-  }
-
-  return oauthError(grant === undefined ? "invalid_request" : "unsupported_grant_type");
+  const session = await internalAdapter.createSession(uid, false);
+  const cookie = `${authCookies.sessionToken.name}=${session.token}.${await makeSignature(session.token, secret)}`;
+  const r = await o.auth.api.oauth2Consent({ body: { accept: true, oauth_query: query }, headers: new Headers({ cookie }) }).catch(() => null);
+  if (!r?.url) return null;
+  log.info("authorization granted"); // never the client's self-chosen name
+  return seeOther(r.url);
 }

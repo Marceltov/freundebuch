@@ -1,9 +1,15 @@
 // The OIDC relying party: discovery, the authorize URL (code + PKCE S256, state, nonce), and the code
 // exchange with the id_token's claims checked. Every failure logs why (log.ts) and is an AuthError; the routes word it.
-import { redirectUriOk } from "../oauth/routes";
 import { processState } from "../core/state";
 import { allowed, nameFrom, type Provider } from "./config";
 import { errorCode, fail, logUrl } from "./log";
+
+// The provider's issuer and endpoints: https anywhere, plain http only on loopback. No fragment, even an empty one.
+function secureUrl(u: unknown): u is string {
+  if (typeof u !== "string" || u.length > 512 || u.includes("#") || !URL.canParse(u)) return false;
+  const { protocol, hostname } = new URL(u);
+  return protocol === "https:" || (protocol === "http:" && (hostname === "localhost" || hostname === "127.0.0.1"));
+}
 
 export type Meta = { issuer: string; authorization_endpoint: string; token_endpoint: string };
 type Fetch = typeof fetch;
@@ -49,13 +55,13 @@ export async function discover(provider: Provider, fetchFn: Fetch = fetch, now =
   const hit = cache.get(key);
   if (hit && now - hit.at < HOUR) return hit.meta;
   // TLS to the provider is what lets exchange skip the id_token's signature: https, or plain http on loopback only.
-  if (!redirectUriOk(issuer)) fail("issuer is not an https URL", { issuer: logUrl(issuer) });
+  if (!secureUrl(issuer)) fail("issuer is not an https URL", { issuer: logUrl(issuer) });
   const doc = await getJson(fetchFn, `${key}/.well-known/openid-configuration`, { headers: { accept: "application/json" } }, "discovery failed");
   // A document naming another issuer is not this provider's.
   if (!sameIssuer(doc.issuer, issuer)) fail("issuer does not match the discovery document", { issuer: logUrl(issuer), document: logUrl(doc.issuer) });
   const { authorization_endpoint, token_endpoint } = doc;
-  if (!redirectUriOk(authorization_endpoint)) fail("discovery endpoint is not https", { endpoint: "authorization_endpoint" });
-  if (!redirectUriOk(token_endpoint)) fail("discovery endpoint is not https", { endpoint: "token_endpoint" });
+  if (!secureUrl(authorization_endpoint)) fail("discovery endpoint is not https", { endpoint: "authorization_endpoint" });
+  if (!secureUrl(token_endpoint)) fail("discovery endpoint is not https", { endpoint: "token_endpoint" });
   const meta = { issuer, authorization_endpoint, token_endpoint };
   cache.set(key, { at: now, meta });
   return meta;

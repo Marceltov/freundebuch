@@ -1,3 +1,4 @@
+import { accessToken } from "../testing/oauth";
 import Anthropic from "@anthropic-ai/sdk";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { IDENTITY_COOKIE } from "../auth/session";
@@ -56,9 +57,10 @@ test("without an API key there is no chat", async () => {
 });
 
 test("only the web app's own cookie: an access token, another site or nobody gets 401", async () => {
-  expect(
-    (await post({ turns: [{ role: "user", content: "x" }] }, { authorization: `Bearer ${sign("access", { aud: `${BASE}/api/v1`, uid: s.a.userId })}` })).status,
-  ).toBe(401);
+  vi.stubEnv("PUBLIC_URL", BASE);
+  expect((await post({ turns: [{ role: "user", content: "x" }] }, { authorization: `Bearer ${await accessToken(`${BASE}/api/v1`, s.a.userId)}` })).status).toBe(
+    401,
+  );
   expect(
     (
       await post(

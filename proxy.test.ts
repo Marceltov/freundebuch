@@ -34,7 +34,7 @@ test("a signed identity cookie passes; a forged, expired or other-secret one doe
   expect(isNext(proxy(req("/p/x", cookie(sign("identity", { uid: "u" })))))).toBe(true);
   expect(isNext(proxy(req("/p/x", cookie("x.y"))))).toBe(false);
   expect(isNext(proxy(req("/p/x", cookie(sign("identity", { uid: "u" }, Date.now() - 604_801_000)))))).toBe(false);
-  expect(isNext(proxy(req("/p/x", cookie(sign("access", { aud: "http://localhost:3000/mcp", uid: "u" })))))).toBe(false);
+  expect(isNext(proxy(req("/p/x", cookie(sign("oidc", { state: "s", nonce: "n", verifier: "v" })))))).toBe(false);
   const signed = sign("identity", { uid: "u" });
   vi.stubEnv("FREUNDEBUCH_SECRET", "b".repeat(40));
   resetSecretForTests();

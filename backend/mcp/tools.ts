@@ -1,7 +1,7 @@
 // The tools Claude gets, in one table: the MCP endpoint (mcp.ts) offers them to a connected client, and the in-app chat
 // (chat.ts) to its own Claude. Each runs as the viewer it is given, over the same domain functions the REST API uses, so
 // privacy is decided in the domain, never by Claude. Results carry paths; mcp.ts makes them absolute for its clients.
-// Every result also carries `next`: what Claude should do now, worked out here from what the domain returned (docs/adr/0010). It
+// Every result also carries `guidance`: what Claude should do now, worked out here from what the domain returned (docs/adr/0010). It
 // is built only from those results, which the domain read through visible(), so it can't name what the viewer may not see.
 import * as z from "zod";
 import { linkedBriefing, type LinkedBriefing } from "../reading/linked";
@@ -106,7 +106,7 @@ export type Tool = {
     idempotentHint?: boolean;
   };
   /** Checks `args` against `input` (a mismatch is an InvalidInputError, a refusal the caller reports), runs as `v`, and returns
-   * the result as `output` declares it, `next` included: fields the schema doesn't name are dropped. */
+   * the result as `output` declares it, `guidance` included: fields the schema doesn't name are dropped. */
   run(v: Viewer, args: unknown): Promise<Record<string, unknown>>;
   /** Files to hand an MCP client along with the result (`out`, what `run` returned): what the JSON can only link to, and the
    * links need a sign-in the client doesn't have. */
@@ -119,7 +119,7 @@ const Next = z
   .describe("What to do now, worked out from what this call did: follow it before you answer the user. Empty when there is nothing to do");
 type Next = string[];
 
-// A handler's result, typed by its output schema, with its `next`; `tool` parses it.
+// A handler's result, typed by its output schema, with what to do next; `tool` parses it and sends the lines as `guidance`.
 const ok = <S extends z.ZodType>(_schema: S, body: z.input<S>, next: Next = []) => ({ ...(body as object), next }) as z.input<S> & { next: Next };
 
 // Which book a call runs in. `create`: the book the call names (`book`), the ids it gives must be in it. `one`: the book of the
@@ -176,8 +176,8 @@ function tool<I extends z.ZodObject, O extends z.ZodObject>(t: {
   const inBookOut = t.books === "books" ? t.output : t.output.extend({ book: t.books === "user" ? BookJson.optional() : BookJson });
   const output =
     t.books === "each"
-      ? z.object({ books: z.array(t.output.extend({ book: BookJson })).describe("The result in each of the user's books, oldest first"), next: Next })
-      : inBookOut.extend({ next: Next });
+      ? z.object({ books: z.array(t.output.extend({ book: BookJson })).describe("The result in each of the user's books, oldest first"), guidance: Next })
+      : inBookOut.extend({ guidance: Next });
   const writes = !t.annotations.readOnlyHint;
   return {
     name: t.name,
@@ -198,18 +198,18 @@ function tool<I extends z.ZodObject, O extends z.ZodObject>(t: {
         const field = t.each?.field;
         const some = field ? results.filter((r) => ((r.out as Record<string, unknown>)[field] as unknown[] | undefined)?.length) : results;
         const next = t.each?.next ? t.each.next(results, args) : [...new Set((some.length ? some : results.slice(0, 1)).flatMap((r) => r.next))];
-        return output.parse({ books: results.map((r) => ({ ...r.out, book: r.book })), next }) as Record<string, unknown>;
+        return output.parse({ books: results.map((r) => ({ ...r.out, book: r.book })), guidance: next }) as Record<string, unknown>;
       }
-      const out = await t.handler(w ?? v, args);
+      const { next: lines, ...out } = await t.handler(w ?? v, args);
       const book = w ? await bookRef(w.bookId) : undefined;
-      const next = book && writes && v.books.length > 1 ? [...out.next, `Say that it went to the book ${book.name}.`] : out.next;
-      return output.parse({ ...out, ...(book && { book }), next }) as Record<string, unknown>;
+      const next = book && writes && v.books.length > 1 ? [...lines, `Say that it went to the book ${book.name}.`] : lines;
+      return output.parse({ ...out, ...(book && { book }), guidance: next }) as Record<string, unknown>;
     },
     ...(t.attach ? { attach: t.attach } : {}),
   };
 }
 
-// The lines of `next`. Each is one short instruction in English, about what this call did.
+// The lines of `guidance`. Each is one short instruction in English, about what this call did.
 
 const TRAIT_WORDS: Record<TraitKind, string> = { need: "a need: something to plan around", personality: "personality: how the person is" };
 const nowTrait = (name: string, text: string, kind: TraitKind): Next => [`"${text}" now shows under ${name}'s traits, as ${TRAIT_WORDS[kind]}.`];

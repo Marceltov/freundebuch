@@ -1,392 +1,284 @@
-import { createHash, randomBytes } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { connections } from "sesamcp/mcp";
 import { viewerFromRequest } from "../auth/session";
-import { TTL, cid, resetTokensForTests, verify } from "../auth/tokens";
-import { resetDbForTests } from "../db/testing";
-import { logsOf } from "../core/log";
+import { TTL } from "../auth/tokens";
+import { logTo } from "../core/log";
 import { resetSecretForTests } from "../core/secret";
 import type { Viewer } from "../core/types";
 import { userFromOidc } from "../core/users";
-import {
-  GRANT_TTL,
-  authServerRoute,
-  checkAuthorize,
-  issueCode,
-  metadataPreflight,
-  protectedResourceRoute,
-  registerPreflight,
-  registerRoute,
-  tokenRoute,
-} from "./routes";
+import { resetDbForTests } from "../db/testing";
+import { mcpRoute } from "../mcp/mcp";
+import { API, authorize, BASE, CB, code, exchange, register, token } from "../testing/oauth";
+import { GRANT_TTL, oauth } from "./auth";
+import { authRoute, authServerRoute, checkAuthorize, grant, metadataPreflight, protectedResourceRoute } from "./routes";
 
-const BASE = "http://localhost:3000";
-const RESOURCE = `${BASE}/mcp`;
-const API = `${BASE}/api/v1`;
-const CB = "https://claude.ai/api/mcp/auth_callback";
-const H = { host: "localhost:3000" };
+const MCP = `${BASE}/mcp`;
+const DAY = 86400_000;
 let ann: Viewer;
 
 beforeEach(async () => {
+  vi.stubEnv("PUBLIC_URL", BASE);
   vi.stubEnv("FREUNDEBUCH_SECRET", "test-secret-".padEnd(32, "x"));
   resetSecretForTests();
-  resetTokensForTests();
   await resetDbForTests();
   ann = await userFromOidc({ sub: "ann", name: "Ann" });
 });
 afterEach(() => {
-  vi.restoreAllMocks();
+  vi.useRealTimers();
   vi.unstubAllEnvs();
   resetSecretForTests();
 });
 
-const pkce = () => {
-  const verifier = randomBytes(32).toString("base64url");
-  return { verifier, challenge: createHash("sha256").update(verifier).digest("base64url") };
-};
-
-const post = (path: string, body: BodyInit, type: string) => new Request(BASE + path, { method: "POST", headers: { ...H, "content-type": type }, body });
-const register = (body: unknown) => registerRoute(post("/oauth/register", JSON.stringify(body), "application/json"));
-const form = (path: string, fields: Record<string, string>) => post(path, new URLSearchParams(fields), "application/x-www-form-urlencoded");
-const token = (fields: Record<string, string>) => tokenRoute(form("/oauth/token", fields));
-
-async function clientId(redirect_uris = [CB]) {
-  const res = await register({ client_name: "Claude", redirect_uris });
-  expect(res.status).toBe(201);
-  return (await res.json()).client_id as string;
-}
-
-function authParams(client_id: string, challenge: string, extra: Record<string, string> = {}) {
-  return new URLSearchParams({
-    response_type: "code",
-    client_id,
-    redirect_uri: CB,
-    code_challenge: challenge,
-    code_challenge_method: "S256",
-    state: "a b&c",
-    resource: RESOURCE,
-    ...extra,
-  });
-}
-
-// Registers, checks the authorize request and issues the code a sign-in would; returns what the token request needs.
-async function code(extra: Record<string, string> = {}) {
-  const id = await clientId();
-  const { verifier, challenge } = pkce();
-  const checked = checkAuthorize(authParams(id, challenge, extra), new Headers(H));
-  if (checked.kind !== "page") throw new Error(`not a page: ${checked.kind}`);
-  const res = issueCode(checked.fields, new Headers(H), ann.userId);
-  expect(res.status).toBe(303);
-  const loc = new URL(res.headers.get("location")!);
-  return { id, verifier, code: loc.searchParams.get("code")!, loc };
-}
-const exchange = (c: { id: string; verifier: string; code: string }, extra: Record<string, string> = {}) =>
-  token({ grant_type: "authorization_code", code: c.code, client_id: c.id, redirect_uri: CB, code_verifier: c.verifier, resource: RESOURCE, ...extra });
-
-// The access token as /mcp (or, for an /api/v1 token, the API) would check it.
-const asBearer = (t: string, surface: "mcp" | "api" = "mcp") =>
-  viewerFromRequest(new Request(RESOURCE, { method: "POST", headers: { ...H, authorization: `Bearer ${t}` } }), surface);
+const get = (path: string) => new Request(BASE + path);
+const asApi = (t: string) => viewerFromRequest(new Request(`${API}/x`, { headers: { host: "localhost:3000", authorization: `Bearer ${t}` } }));
+const asMcp = async (t: string) =>
+  (
+    await mcpRoute(
+      new Request(MCP, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${t}`,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          "mcp-protocol-version": "2026-07-28",
+          "mcp-method": "tools/list",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/list",
+          params: {
+            _meta: {
+              "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+              "io.modelcontextprotocol/clientInfo": { name: "t", version: "0" },
+              "io.modelcontextprotocol/clientCapabilities": {},
+            },
+          },
+        }),
+      }),
+    )
+  ).status;
+const refresh = (c: { id: string }, refresh_token: string) => token({ grant_type: "refresh_token", refresh_token, client_id: c.id });
+const at = (ms: number) => vi.useFakeTimers({ now: ms, toFake: ["Date"] });
 
 describe("flow", () => {
-  test("register, authorize, sign in, exchange, use the access token", async () => {
-    const id = await clientId();
-    const { challenge } = pkce();
-    expect(checkAuthorize(authParams(id, challenge), new Headers(H))).toMatchObject({ kind: "page", clientName: "Claude", redirectHost: "claude.ai" });
-
-    const c = await code();
+  test("register, authorize, sign in, exchange, use the access token on /mcp only", async () => {
+    const a = await authorize();
+    expect(a.page.pathname).toBe("/oauth/authorize");
+    expect(await checkAuthorize(a.page.searchParams)).toEqual({ kind: "page", clientName: "Claude", redirectHost: "claude.ai", query: a.query });
+    const c = await code(ann);
     expect(`${c.loc.origin}${c.loc.pathname}`).toBe(CB);
-    expect(c.loc.search).toMatch(/^\?code=[^&]+&state=a\+b%26c&iss=http%3A%2F%2Flocalhost%3A3000$/);
     expect(c.loc.searchParams.get("state")).toBe("a b&c");
-
+    expect(c.loc.searchParams.get("iss")).toBe(`${BASE}/api/auth`);
     const res = await exchange(c);
     expect(res.status).toBe(200);
     expect(res.headers.get("cache-control")).toBe("no-store");
     const body = await res.json();
-    expect(body).toMatchObject({ token_type: "Bearer", expires_in: 3600 });
-    expect(Object.keys(body).sort()).toEqual(["access_token", "expires_in", "refresh_token", "token_type"]);
-    expect(verify("access", body.access_token)).toMatchObject({ aud: RESOURCE, uid: ann.userId });
-    expect(await asBearer(body.access_token)).toEqual(ann);
-    expect(await asBearer(body.access_token, "api")).toBeNull();
+    expect(body).toMatchObject({ token_type: "Bearer", expires_in: 600 });
+    expect(await asMcp(body.access_token)).toBe(200);
+    expect(await asApi(body.access_token)).toBeNull();
   });
 
-  test("the resource decides the audience: /api/v1 is accepted, none means /mcp", async () => {
-    const api = await code({ resource: API });
-    const { access_token } = await (await exchange(api, { resource: API })).json();
-    expect(verify("access", access_token)!.aud).toBe(API);
-    expect(await asBearer(access_token, "api")).toEqual(ann);
-    expect(await asBearer(access_token, "mcp")).toBeNull();
+  test("a token for /api/v1 opens the API and not /mcp", async () => {
+    const c = await code(ann, { resource: API }, { resources: [API] });
+    const { access_token } = await (await exchange(c, { resource: API })).json();
+    expect(await asApi(access_token)).toEqual(ann);
+    expect(await asMcp(access_token)).toBe(401);
+  });
 
-    const id = await clientId();
-    const { verifier, challenge } = pkce();
-    const p = authParams(id, challenge);
-    p.delete("resource");
-    const checked = checkAuthorize(p, new Headers(H));
-    if (checked.kind !== "page") throw new Error("not a page");
-    const plain = new URL(issueCode(checked.fields, new Headers(H), ann.userId).headers.get("location")!).searchParams.get("code")!;
-    const res = await token({ grant_type: "authorization_code", code: plain, client_id: id, redirect_uri: CB, code_verifier: verifier });
-    expect(verify("access", (await res.json()).access_token)!.aud).toBe(RESOURCE);
+  test("connecting again as the same user keeps one account, and gives the browser no cookie", async () => {
+    await code(ann);
+    const a = await authorize();
+    const res = await grant(a.query, ann.userId);
+    expect(res!.headers.getSetCookie()).toEqual([]);
+    const { auth } = (await oauth())!;
+    expect(await (await auth.$context).adapter.count({ model: "user", where: [{ field: "id", value: ann.userId }] })).toBe(1);
+    expect(await connections(auth, ann.userId)).toHaveLength(2);
   });
 
   test("refresh rotates; the old refresh token is spent", async () => {
-    const c = await code();
+    const c = await code(ann);
     const first = await (await exchange(c)).json();
-    const res = await token({ grant_type: "refresh_token", refresh_token: first.refresh_token, client_id: c.id });
-    expect(res.status).toBe(200);
-    const second = await res.json();
+    const second = await (await refresh(c, first.refresh_token)).json();
     expect(second.refresh_token).not.toBe(first.refresh_token);
-    expect(await asBearer(second.access_token)).toEqual(ann);
-    const again = await token({ grant_type: "refresh_token", refresh_token: first.refresh_token, client_id: c.id });
+    expect(await asMcp(second.access_token)).toBe(200);
+    const again = await refresh(c, first.refresh_token);
     expect(again.status).toBe(400);
-    expect(await again.json()).toEqual({ error: "invalid_grant" });
-  });
-
-  test("the code's user and sign-in limit are carried into the tokens and through refresh", async () => {
-    const c = await code();
-    const until = verify("code", c.code)!.until;
-    expect(Math.abs(until - (Math.floor(Date.now() / 1000) + GRANT_TTL))).toBeLessThanOrEqual(1);
-    const first = await (await exchange(c)).json();
-    expect(verify("access", first.access_token)?.uid).toBe(ann.userId);
-    expect(verify("refresh", first.refresh_token)).toMatchObject({ uid: ann.userId, until });
-    const second = await (await token({ grant_type: "refresh_token", refresh_token: first.refresh_token, client_id: c.id })).json();
-    expect(verify("access", second.access_token)?.uid).toBe(ann.userId);
-    expect(verify("refresh", second.refresh_token)).toMatchObject({ uid: ann.userId, until });
+    expect((await again.json()).error).toBe("invalid_grant");
   });
 
   test("the refresh chain outlives the browser's 7 days and ends after 90", async () => {
-    expect(GRANT_TTL).toBe(90 * 24 * 3600);
-    const c = await code();
+    const c = await code(ann);
     let { refresh_token } = await (await exchange(c)).json();
     const start = Date.now();
-    // Refreshed every 29 days (a refresh token itself lasts 30), the chain carries on past the identity cookie's lifetime...
+    expect(TTL.identity).toBeLessThan(29 * 86400);
+    // Refreshed every 29 days (a refresh token itself lasts 30).
     for (const day of [29, 58, 87]) {
-      vi.spyOn(Date, "now").mockReturnValue(start + day * 86400_000);
-      const res = await token({ grant_type: "refresh_token", refresh_token, client_id: c.id });
+      at(start + day * DAY);
+      const res = await refresh(c, refresh_token);
       expect(res.status, `day ${day}`).toBe(200);
       ({ refresh_token } = await res.json());
     }
-    expect(TTL.identity).toBeLessThan(29 * 86400);
-    // ...until the grant's 90 days are up.
-    vi.spyOn(Date, "now").mockReturnValue(start + (GRANT_TTL + 2) * 1000);
-    let res = new Response();
-    expect(await logsOf(async () => (res = await token({ grant_type: "refresh_token", refresh_token, client_id: c.id })))).toEqual([
-      { level: "warn", component: "oauth", msg: "refresh refused", reason: "sign-in past its lifetime" },
-    ]);
+    at(start + (GRANT_TTL + 2) * 1000);
+    const res = await refresh(c, refresh_token);
+    expect(res.status).toBe(400);
     expect((await res.json()).error).toBe("invalid_grant");
   });
 
-  test("a refresh token is bound to its client", async () => {
-    const c = await code();
-    const { refresh_token } = await (await exchange(c)).json();
-    const other = await clientId(["https://other.example/cb"]);
-    expect((await (await token({ grant_type: "refresh_token", refresh_token, client_id: other })).json()).error).toBe("invalid_grant");
+  test("a changed secret ends every connection", async () => {
+    const c = await code(ann);
+    const t = await (await exchange(c)).json();
+    vi.stubEnv("FREUNDEBUCH_SECRET", "other-secret-".padEnd(40, "y"));
+    resetSecretForTests();
+    expect(await asMcp(t.access_token)).toBe(401);
+    expect((await refresh(c, t.refresh_token)).status).toBe(400);
+    expect(await connections((await oauth())!.auth, ann.userId)).toEqual([]);
+    const fresh = await (await exchange(await code(ann))).json();
+    expect(await asMcp(fresh.access_token)).toBe(200);
+  });
+
+  test("what the log says of a grant names nobody", async () => {
+    await oauth(); // opened with this test's secret first
+    const lines: string[] = [];
+    const restore = logTo((l) => void lines.push(l));
+    await code(ann);
+    restore();
+    expect(lines.map((l) => JSON.parse(l).msg)).toEqual(["authorization granted"]);
+    expect(lines.join()).not.toMatch(/Ann|Claude/);
   });
 });
 
 describe("token refusals", () => {
-  test("wrong code_verifier", async () => {
-    const c = await code();
-    const res = await exchange({ ...c, verifier: pkce().verifier });
-    expect(res.status).toBe(400);
-    expect((await res.json()).error).toBe("invalid_grant");
-    expect((await exchange(c)).status).toBe(200); // a failed attempt doesn't spend the code
+  test.each<[string, Record<string, string>]>([
+    ["a wrong code_verifier", { code_verifier: "x".repeat(43) }],
+    ["a redirect_uri differing from the code's", { redirect_uri: `${CB}/` }],
+    ["another resource", { resource: `${BASE}/other` }],
+    ["the other resource we serve", { resource: API }],
+  ])("%s", async (_, extra) => {
+    const res = await exchange(await code(ann), extra);
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(await res.json()).not.toHaveProperty("access_token");
   });
-  test("code reused", async () => {
-    const c = await code();
+
+  test("a code used twice, or after its time", async () => {
+    const c = await code(ann);
     expect((await exchange(c)).status).toBe(200);
-    expect((await (await exchange(c)).json()).error).toBe("invalid_grant");
+    expect((await exchange(c)).status).toBeGreaterThanOrEqual(400);
+    const late = await code(ann);
+    at(Date.now() + 601_000);
+    expect((await exchange(late)).status).toBeGreaterThanOrEqual(400);
   });
-  test("code after 301 s", async () => {
-    const c = await code();
-    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 301_000);
-    expect((await (await exchange(c)).json()).error).toBe("invalid_grant");
+
+  test("a refresh token is bound to its client", async () => {
+    const t = await (await exchange(await code(ann))).json();
+    const other = await (await register()).json();
+    expect((await refresh({ id: other.client_id }, t.refresh_token)).status).toBe(400);
   });
-  test("redirect_uri differing from the code's", async () => {
-    const c = await code();
-    expect((await (await exchange(c, { redirect_uri: `${CB}/` })).json()).error).toBe("invalid_grant");
-  });
-  test("another resource, even the other one we serve", async () => {
-    const c = await code();
-    expect((await (await exchange(c, { resource: `${BASE}/other` })).json()).error).toBe("invalid_grant");
-    expect((await (await exchange(c, { resource: API })).json()).error).toBe("invalid_grant");
-  });
-  test("another resource on refresh", async () => {
-    const c = await code();
-    const { refresh_token } = await (await exchange(c)).json();
-    expect((await (await token({ grant_type: "refresh_token", refresh_token, client_id: c.id, resource: API })).json()).error).toBe("invalid_grant");
-  });
-  test("another client's id", async () => {
-    const c = await code();
-    expect((await (await exchange({ ...c, id: await clientId(["https://other.example/cb"]) })).json()).error).toBe("invalid_grant");
-  });
-  test("a forged client_id is invalid_client", async () => {
-    const c = await code();
-    expect((await (await exchange({ ...c, id: "x.y" })).json()).error).toBe("invalid_client");
-  });
-  test("missing parameters, unknown grant", async () => {
-    expect((await (await token({ grant_type: "authorization_code" })).json()).error).toBe("invalid_request");
-    expect((await (await token({ grant_type: "password" })).json()).error).toBe("unsupported_grant_type");
-    expect((await (await token({})).json()).error).toBe("invalid_request");
+
+  test("client_credentials gives no token", async () => {
+    const { client_id } = await (await register()).json();
+    const res = await token({ grant_type: "client_credentials", client_id });
+    expect(res.status).toBeGreaterThanOrEqual(400);
   });
 });
 
-describe("checkAuthorize", () => {
-  test.each([
-    [
-      "a tampered client_id",
-      "unknown_client",
-      (p: URLSearchParams) =>
-        p.set(
-          "client_id",
-          p.get("client_id")!.replace(/.$/, (c) => (c === "A" ? "B" : "A")),
-        ),
-    ],
-    ["a redirect_uri with a trailing slash", "bad_redirect_uri", (p: URLSearchParams) => p.set("redirect_uri", `${CB}/`)],
-    ["a duplicated redirect_uri", "bad_redirect_uri", (p: URLSearchParams) => p.append("redirect_uri", CB)],
-  ])("%s: an error, never a redirect", async (_, reason, change) => {
-    const p = authParams(await clientId(), pkce().challenge);
-    change(p);
-    expect(checkAuthorize(p, new Headers(H))).toEqual({ kind: "error", reason });
+describe("the authorize request", () => {
+  test("a forged client or an unregistered redirect_uri never leads to the client", async () => {
+    const client = await authorize({ client_id: "forged" });
+    expect(client.page.origin).toBe(BASE);
+    expect(await checkAuthorize(client.page.searchParams)).toEqual({ kind: "error", reason: "unknown_client" });
+    const redirect = await authorize({ redirect_uri: `${CB}/` });
+    expect(redirect.page.origin).toBe(BASE);
+    expect(await checkAuthorize(redirect.page.searchParams)).toMatchObject({ kind: "error", reason: "bad_redirect_uri" });
   });
 
-  test.each([
-    ["code_challenge", "invalid_request"],
-    ["code_challenge_method", "invalid_request"],
-    ["response_type", "unsupported_response_type"],
-  ])("missing %s redirects with %s, state and iss", async (name, error) => {
-    const p = authParams(await clientId(), pkce().challenge);
-    p.delete(name);
-    const r = checkAuthorize(p, new Headers(H));
-    expect(r.kind).toBe("redirect");
-    const loc = new URL((r as { location: string }).location);
-    expect(`${loc.origin}${loc.pathname}`).toBe(CB);
-    expect(Object.fromEntries(loc.searchParams)).toEqual({ error, state: "a b&c", iss: BASE });
+  test.each<[string, Record<string, string>]>([
+    ["no PKCE", { code_challenge: "", code_challenge_method: "" }],
+    ["plain PKCE", { code_challenge_method: "plain" }],
+    ["a foreign resource", { resource: "https://evil.example/mcp" }],
+  ])("%s gets no page to sign in on", async (_, extra) => {
+    const { page } = await authorize(extra);
+    expect((await checkAuthorize(page.searchParams)).kind).toBe("error");
   });
 
-  test("plain PKCE and a foreign resource redirect with an error", async () => {
-    const id = await clientId();
-    expect(checkAuthorize(authParams(id, pkce().challenge, { code_challenge_method: "plain" }), new Headers(H)).kind).toBe("redirect");
-    for (const resource of ["https://evil.example/mcp", `${BASE}/other`, `${BASE}/mcp/`]) {
-      const r = checkAuthorize(authParams(id, pkce().challenge, { resource }), new Headers(H));
-      expect(new URL((r as { location: string }).location).searchParams.get("error")).toBe("invalid_target");
-    }
+  test("one that was changed, or is too old, is expired, and no grant comes of it", async () => {
+    const a = await authorize();
+    const changed = a.query.replace("state=a", "state=b");
+    expect(changed).not.toBe(a.query);
+    expect(await checkAuthorize(new URLSearchParams(changed))).toEqual({ kind: "error", reason: "expired" });
+    expect(await grant(changed, ann.userId)).toBeNull();
+    at(Date.now() + 11 * 60_000);
+    expect(await checkAuthorize(a.page.searchParams)).toEqual({ kind: "error", reason: "expired" });
+    expect(await grant(a.query, ann.userId)).toBeNull();
+    expect(await checkAuthorize(new URLSearchParams())).toEqual({ kind: "error", reason: "expired" });
   });
 
-  test("fields carry only the OAuth parameters", async () => {
-    const r = checkAuthorize(authParams(await clientId(), pkce().challenge, { password: "x", scope: "all" }), new Headers(H));
-    expect(Object.keys((r as { fields: Record<string, string> }).fields).sort()).toEqual([
-      "client_id",
-      "code_challenge",
-      "code_challenge_method",
-      "redirect_uri",
-      "resource",
-      "response_type",
-      "state",
-    ]);
+  test("the page's own parameters don't break the signature", async () => {
+    const a = await authorize();
+    expect(await checkAuthorize(new URLSearchParams(`${a.query}&error=too_many_attempts&retry=3`))).toMatchObject({ kind: "page", query: a.query });
   });
 
   test("a client without a name is shown by its redirect host", async () => {
-    const id = (await (await register({ redirect_uris: [CB] })).json()).client_id;
-    expect(checkAuthorize(authParams(id, pkce().challenge), new Headers(H))).toMatchObject({ clientName: "claude.ai", redirectHost: "claude.ai" });
+    const a = await authorize({}, { client_name: undefined });
+    expect(await checkAuthorize(a.page.searchParams)).toMatchObject({ clientName: "claude.ai", redirectHost: "claude.ai" });
   });
 });
 
 describe("register", () => {
-  test.each([
+  test.each<[string, Record<string, unknown>]>([
     ["no redirect_uris", { redirect_uris: [] }],
     ["http on a public host", { redirect_uris: ["http://example.com/cb"] }],
-    ["a fragment", { redirect_uris: ["https://x/cb#f"] }],
-    ["six URIs", { redirect_uris: Array.from({ length: 6 }, (_, i) => `https://x/${i}`) }],
-    ["a long URI", { redirect_uris: [`https://x/${"a".repeat(503)}`] }],
-    ["a long client_name", { client_name: "x".repeat(101), redirect_uris: [CB] }],
-    ["a non-string client_name", { client_name: 1, redirect_uris: [CB] }],
-    ["a bidi override in client_name", { client_name: "Claude\u202eevil", redirect_uris: [CB] }],
-    ["a control character in client_name", { client_name: "a\nb", redirect_uris: [CB] }],
-    ["not an object", [CB]],
-  ])("%s: 400", async (_, body) => {
-    const res = await register(body);
-    expect(res.status).toBe(400);
-    expect(["invalid_redirect_uri", "invalid_client_metadata"]).toContain((await res.json()).error);
+    ["six URIs", { redirect_uris: Array.from({ length: 6 }, (_, i) => `https://x.example/${i}`) }],
+    ["a long URI", { redirect_uris: [`https://x.example/${"a".repeat(503)}`] }],
+    ["a long client_name", { client_name: "x".repeat(101) }],
+    ["a non-string client_name", { client_name: 1 }],
+    ["a name with a bidi override", { client_name: "Cla‮ude" }],
+  ])("%s is refused", async (_, body) => {
+    expect((await register(body)).status).toBe(400);
   });
-
-  test("not JSON: 400", async () => {
-    expect((await registerRoute(post("/oauth/register", "{", "application/json"))).status).toBe(400);
+  test("not JSON, or too large", async () => {
+    const post = (body: string) => authRoute(new Request(`${BASE}/api/auth/oauth2/register`, { method: "POST", body }));
+    expect((await post("nope")).status).toBe(400);
+    expect((await post("x".repeat(17 * 1024))).status).toBe(413);
   });
-
-  test("loopback http is accepted; extra fields are not signed", async () => {
-    const res = await register({ redirect_uris: ["http://127.0.0.1:5555/cb", "http://localhost/cb"], scope: "x", client_secret: "s" });
-    expect(res.status).toBe(201);
-    const body = await res.json();
-    expect(body).toEqual({
-      client_id: body.client_id,
-      redirect_uris: ["http://127.0.0.1:5555/cb", "http://localhost/cb"],
-      token_endpoint_auth_method: "none",
-      grant_types: ["authorization_code", "refresh_token"],
-      response_types: ["code"],
-    });
-    expect(Buffer.from(body.client_id.split(".")[0], "base64url").toString()).not.toContain("scope");
+  test("loopback http is accepted", async () => {
+    expect((await register({ redirect_uris: ["http://127.0.0.1:1234/cb"] })).status).toBe(201);
   });
 });
 
-test("issueCode sends the browser back with a code carrying the user", async () => {
-  const id = await clientId();
-  const fields = Object.fromEntries(authParams(id, pkce().challenge));
-  const loc = new URL(issueCode(fields, new Headers(H), ann.userId).headers.get("location")!);
-  expect(loc.searchParams.get("state")).toBe("a b&c");
-  expect(loc.searchParams.get("iss")).toBe(BASE);
-  expect(verify("code", loc.searchParams.get("code")!)).toMatchObject({ cid: cid(id), redirect_uri: CB, resource: RESOURCE, uid: ann.userId });
-});
-
-test("a rotated secret invalidates access and refresh tokens", async () => {
-  const c = await code();
-  const { access_token, refresh_token } = await (await exchange(c)).json();
-  vi.stubEnv("FREUNDEBUCH_SECRET", "rotated-".padEnd(32, "y"));
-  resetSecretForTests();
-  expect(await asBearer(access_token)).toBeNull();
-  expect((await (await token({ grant_type: "refresh_token", refresh_token, client_id: c.id })).json()).error).toBe("invalid_grant");
-});
-
-describe("CORS for browser-based clients", () => {
-  const get = (path: string) => new Request(BASE + path, { headers: H });
-  test("metadata, register and token answer with Access-Control-Allow-Origin: *", async () => {
-    const c = await code();
-    for (const res of [
-      protectedResourceRoute(get("/.well-known/oauth-protected-resource/mcp")),
-      authServerRoute(get("/.well-known/oauth-authorization-server")),
-      await register({ redirect_uris: [CB] }),
-      await register({ redirect_uris: [] }),
-      await exchange(c),
-      await token({ grant_type: "nope" }),
-    ])
-      expect(res.headers.get("access-control-allow-origin")).toBe("*");
-  });
-  test("preflights", () => {
-    for (const [res, method] of [
-      [metadataPreflight(), "GET"],
-      [registerPreflight(), "POST"],
-    ] as const) {
-      expect(res.status).toBe(204);
-      expect(res.headers.get("access-control-allow-origin")).toBe("*");
-      expect(res.headers.get("access-control-allow-methods")).toBe(method);
-      expect(res.headers.get("access-control-allow-headers")).toBe("content-type, mcp-protocol-version");
-    }
-  });
+test("only the OAuth server's own steps are served; they answer any origin, authorize doesn't", async () => {
+  for (const p of ["get-session", "sign-up/email", "token", "oauth2/consent", "oauth2/get-clients", "list-sessions", "ok", "error"])
+    expect((await authRoute(get(`/api/auth/${p}`))).status, p).toBe(404);
+  expect((await authRoute(get("/api/auth/jwks"))).headers.get("access-control-allow-origin")).toBe("*");
+  const preflight = (p: string) => authRoute(new Request(`${BASE}/api/auth/oauth2/${p}`, { method: "OPTIONS" }));
+  expect((await preflight("token")).status).toBe(204);
+  expect((await preflight("authorize")).status).toBe(404);
+  expect(metadataPreflight().headers.get("access-control-allow-methods")).toBe("GET");
 });
 
 test("metadata documents", async () => {
-  const get = (path: string) => new Request(BASE + path, { headers: H });
-  expect(await protectedResourceRoute(get("/.well-known/oauth-protected-resource/mcp")).json()).toEqual({
-    resource: RESOURCE,
-    authorization_servers: [BASE],
+  expect(await (await protectedResourceRoute()).json()).toEqual({
+    resource: MCP,
+    authorization_servers: [`${BASE}/api/auth`],
     bearer_methods_supported: ["header"],
+    scopes_supported: ["openid", "offline_access"],
   });
-  expect(await authServerRoute(get("/.well-known/oauth-authorization-server")).json()).toEqual({
-    issuer: BASE,
-    authorization_endpoint: `${BASE}/oauth/authorize`,
-    token_endpoint: `${BASE}/oauth/token`,
-    registration_endpoint: `${BASE}/oauth/register`,
-    response_types_supported: ["code"],
-    grant_types_supported: ["authorization_code", "refresh_token"],
+  const server = await (await authServerRoute(get("/.well-known/oauth-authorization-server"))).json();
+  expect(server).toMatchObject({
+    issuer: `${BASE}/api/auth`,
+    authorization_endpoint: `${BASE}/api/auth/oauth2/authorize`,
+    token_endpoint: `${BASE}/api/auth/oauth2/token`,
+    registration_endpoint: `${BASE}/api/auth/oauth2/register`,
     code_challenge_methods_supported: ["S256"],
-    token_endpoint_auth_methods_supported: ["none"],
-    authorization_response_iss_parameter_supported: true,
   });
+  expect(server).not.toHaveProperty("introspection_endpoint");
+});
+
+test("without PUBLIC_URL there is no OAuth server and no MCP endpoint", async () => {
+  vi.stubEnv("PUBLIC_URL", "");
+  expect((await protectedResourceRoute()).status).toBe(404);
+  expect((await authServerRoute(get("/"))).status).toBe(404);
+  expect((await register()).status).toBe(404);
+  expect(await asMcp("x")).toBe(404);
+  expect(await asApi("x")).toBeNull();
 });

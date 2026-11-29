@@ -46,12 +46,12 @@ test("the tool says to draft, and with no birthday filed, to ask for it first", 
   // Before Anna's birthday (3 November), so she is still about to turn 40.
   vi.useFakeTimers({ toFake: ["Date"], now: Date.parse("2026-10-25T12:00:00Z") });
   const tool = toolByName("birthday_message")!;
-  const drafting = (await tool.run(s.a, { personId: s.anna })) as { next: string[] };
-  expect(drafting.next[0]).toMatch(/^Draft a short birthday message from the user to Anna, .* who turns 40/);
-  const none = (await tool.run(s.a, { personId: s.lena })) as { next: string[]; birthday: null };
+  const drafting = (await tool.run(s.a, { personId: s.anna })) as { guidance: string[] };
+  expect(drafting.guidance[0]).toMatch(/^Draft a short birthday message from the user to Anna, .* who turns 40/);
+  const none = (await tool.run(s.a, { personId: s.lena })) as { guidance: string[]; birthday: null };
   expect(none.birthday).toBeNull();
-  expect(none.next[0]).toMatch(/No birthday is filed for Lena/);
-  const final = (await tool.run(s.a, { personId: s.anna, text: "Alles Gute!" })) as { next: string[]; send: unknown[] };
+  expect(none.guidance[0]).toMatch(/No birthday is filed for Lena/);
+  const final = (await tool.run(s.a, { personId: s.anna, text: "Alles Gute!" })) as { guidance: string[]; send: unknown[] };
   expect(final.send).toHaveLength(4);
-  expect(final.next[0]).toMatch(/nothing is sent until they do/);
+  expect(final.guidance[0]).toMatch(/nothing is sent until they do/);
 });

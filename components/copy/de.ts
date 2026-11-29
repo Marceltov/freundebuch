@@ -49,6 +49,7 @@ export const de = {
   connectClient: "{client} verbinden",
   connectRedirect: "Nach der Anmeldung geht es zurück zu {host}.",
   unknownClient: "Unbekannter Client. Verbinde freundebuch in deinem MCP-Client neu.",
+  connectExpired: "Diese Anfrage ist abgelaufen. Fang in deinem MCP-Client neu an.",
   badRedirectUri: "Diese Rücksprungadresse hat der Client nicht registriert.",
 
   // The shell

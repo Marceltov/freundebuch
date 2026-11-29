@@ -4,11 +4,11 @@ Everything is an environment variable. [`.env.example`](https://github.com/Marce
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `PUBLIC_URL` | derived from the request | The address clients reach freundebuch at (OAuth issuer, links in notifications). Set it behind a reverse proxy. |
-| `DATA_DIR` | `/data` | Where the database (`freundebuch.db`) and the generated secret live. Bind-mount a folder here, so a backup of the server's data includes it. |
+| `PUBLIC_URL` | derived from the request | The address clients reach freundebuch at (links in notifications). Required for `/mcp` and access tokens. Set it behind a reverse proxy. |
+| `DATA_DIR` | `/data` | Where the database (`freundebuch.db`), the connected clients (`auth.sqlite`) and the generated secret live. Bind-mount a folder here, so a backup of the server's data includes it. |
 | `PORT` | `3000` | Port the server listens on. |
 | `TZ` | `Europe/Berlin` | Birthdays and "today" are computed in this IANA time zone. |
-| `FREUNDEBUCH_SECRET` | generated into `${DATA_DIR}/secret` | Signs OAuth tokens and sign-in cookies; at least 32 bytes (`openssl rand -hex 32`). Changing it signs out every browser and every connected Claude. |
+| `FREUNDEBUCH_SECRET` | generated into `${DATA_DIR}/secret` | Signs sign-in cookies and seals the keys that sign access tokens; at least 32 bytes (`openssl rand -hex 32`). Changing it signs out every browser and every connected Claude. |
 | `FREUNDEBUCH_OIDC_ISSUER` | none, required | OIDC issuer URL (authentik). |
 | `FREUNDEBUCH_OIDC_CLIENT_ID` | none, required | Client ID. |
 | `FREUNDEBUCH_OIDC_CLIENT_SECRET` | none, required | Client secret. |

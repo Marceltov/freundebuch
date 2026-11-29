@@ -3,7 +3,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sql } from "kysely";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { sign } from "../auth/tokens";
 import { calendarRoute } from "../sharing/calendar";
 import { shareFile } from "../conversations/files";
 import { unchecked, firstBook } from "../db/testing";
@@ -12,6 +11,7 @@ import { mcpRoute } from "./mcp";
 import { resetSecretForTests } from "../core/secret";
 import { DINNER_TRANSCRIPT, seed, type Seed } from "../testing/fixtures";
 import { asRamble } from "../testing/fixtures";
+import { accessToken } from "../testing/oauth";
 import type { Viewer } from "../core/types";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- the tests read tool results by shape, which the output schemas check
@@ -22,6 +22,7 @@ let logs: string[] = [];
 let restoreLog = () => {};
 let s: Seed;
 beforeEach(async () => {
+  vi.stubEnv("PUBLIC_URL", "http://localhost:3000");
   vi.stubEnv("FREUNDEBUCH_SECRET", "s".repeat(40));
   resetSecretForTests();
   s = await seed();
@@ -37,7 +38,7 @@ afterEach(() => {
 const V = "2026-07-28";
 const META = { "io.modelcontextprotocol/clientInfo": { name: "t", version: "0" }, "io.modelcontextprotocol/clientCapabilities": {} };
 const RESOURCE = "http://localhost:3000/mcp";
-const bearer = (v: Viewer, aud = RESOURCE) => ({ authorization: `Bearer ${sign("access", { aud, uid: v.userId })}` });
+const bearer = async (v: Viewer) => ({ authorization: `Bearer ${await accessToken(RESOURCE, v.userId)}` });
 
 // A request as `as` (null: no token). `headers` override the defaults.
 async function rpc(as: Viewer | null, method: string, params: Record<string, unknown> = {}, headers: Record<string, string> = {}, withMeta = true) {
@@ -53,7 +54,7 @@ async function rpc(as: Viewer | null, method: string, params: Record<string, unk
         "mcp-protocol-version": V,
         "mcp-method": method,
         ...name,
-        ...(as && bearer(as)),
+        ...(as && (await bearer(as))),
         ...headers,
       },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: withMeta ? { ...params, _meta } : params }),
@@ -66,7 +67,7 @@ const call = async (as: Viewer, tool: string, args: Record<string, unknown>): Pr
   const result = (await (await rpc(as, "tools/call", { name: tool, arguments: args })).json()).result;
   const sc = result?.structuredContent;
   if (as.books.length === 1 && sc) {
-    const { book, ...rest } = sc.books?.length === 1 ? { ...sc.books[0], next: sc.next } : sc; // eslint-disable-line @typescript-eslint/no-unused-vars
+    const { book, ...rest } = sc.books?.length === 1 ? { ...sc.books[0], guidance: sc.guidance } : sc; // eslint-disable-line @typescript-eslint/no-unused-vars
     result.structuredContent = rest;
   }
   return result;
@@ -178,7 +179,7 @@ describe("protocol", () => {
     const text = JSON.stringify(await res.json());
     expect(text).toContain(V);
     expect(text).toContain("Pass the ramble verbatim as transcript, never a summary.");
-    expect(text).toContain("Every tool result carries next");
+    expect(text).toContain("Every tool result carries guidance");
     expect(text).toContain("Prefer an existing group, by name or other name, over a new one");
   });
 
@@ -189,19 +190,15 @@ describe("protocol", () => {
 
   test("no token, or a token that isn't for /mcp, is 401 pointing at the resource metadata", async () => {
     const metadata = 'resource_metadata="http://localhost:3000/.well-known/oauth-protected-resource/mcp"';
-    const none = await rpc(null, "tools/list");
-    expect(none.status).toBe(401);
-    expect(none.headers.get("www-authenticate")).toBe(`Bearer ${metadata}`);
-    const garbage = await rpc(null, "tools/list", {}, { authorization: "Bearer nope" });
-    expect(garbage.status).toBe(401);
-    // One we signed for the API, or one that has expired: the client should refresh.
     for (const token of [
-      sign("access", { aud: "http://localhost:3000/api/v1", uid: s.a.userId }),
-      sign("access", { aud: RESOURCE, uid: s.a.userId }, Date.now() - 7200_000),
+      undefined,
+      "nope",
+      await accessToken("http://localhost:3000/api/v1", s.a.userId),
+      await accessToken(RESOURCE, s.a.userId, Date.now() - 7200_000), // expired
     ]) {
-      const res = await rpc(null, "tools/list", {}, { authorization: `Bearer ${token}` });
+      const res = await rpc(null, "tools/list", {}, token ? { authorization: `Bearer ${token}` } : {});
       expect(res.status).toBe(401);
-      expect(res.headers.get("www-authenticate")).toBe(`Bearer error="invalid_token", ${metadata}`);
+      expect(res.headers.get("www-authenticate")).toContain(metadata);
     }
   });
 
@@ -228,13 +225,13 @@ describe("tools", () => {
     expect(JSON.parse(r.content[0].text)).toEqual({ ...r.structuredContent, book: { id: s.a.bookId, name: "Unser Buch" } });
   });
 
-  test("a result's filed items link absolutely, and next reaches clients that read only text", async () => {
+  test("a result's filed items link absolutely, and guidance reaches clients that read only text", async () => {
     const r = await call(s.a, "record", asRamble(ramble()));
-    const { conversations, filed, next } = r.structuredContent;
+    const { conversations, filed, guidance } = r.structuredContent;
     const conversationId = conversations[0].id;
     for (const f of filed.facts) expect(f.url).toBe(`http://localhost:3000/c/${conversationId}#facts-${f.id}`);
-    expect(next[0]).toBe("Read back in one or two sentences what you filed, part by part, with the day (2026-10-22) and the links.");
-    expect(JSON.parse(r.content[0].text).next).toEqual(next);
+    expect(guidance[0]).toBe("Read back in one or two sentences what you filed, part by part, with the day (2026-10-22) and the links.");
+    expect(JSON.parse(r.content[0].text).guidance).toEqual(guidance);
   });
 
   test("every person and conversation comes with an absolute link into the web app", async () => {
@@ -283,7 +280,7 @@ describe("tools", () => {
   test("whats_due and set_interval", async () => {
     expect((await call(s.a, "whats_due", { from: "2026-10-23" })).structuredContent.items.map((i: { date: string }) => i.date)).toEqual(["2026-10-24"]);
     const set = await call(s.a, "set_interval", { personId: s.anna, days: 14 });
-    expect(set.structuredContent).toEqual({ personId: s.anna, days: 14, confirmed: true, url: `http://localhost:3000/p/${s.anna}`, next: [] });
+    expect(set.structuredContent).toEqual({ personId: s.anna, days: 14, confirmed: true, url: `http://localhost:3000/p/${s.anna}`, guidance: [] });
     expect((await call(s.a, "briefing", { personId: s.anna })).structuredContent.freshness.intervalDays).toBe(14);
   });
 
@@ -431,7 +428,7 @@ describe("groups over MCP", () => {
     const arbeit = list.find((g: { name: string }) => g.name === "Arbeit");
     expect(arbeit).toMatchObject({ aliases: ["Job", "Kollegen"], url: `http://localhost:3000/g/${arbeit.id}` });
     const rel = (await call(s.a, "relate", { kind: "group", name: "Kollegen", members: [s.anna], visibility: "shared" })).structuredContent;
-    expect(rel).toEqual({ added: 1, already: 0, id: arbeit.id, name: "Arbeit", url: arbeit.url, next: [] });
+    expect(rel).toEqual({ added: 1, already: 0, id: arbeit.id, name: "Arbeit", url: arbeit.url, guidance: [] });
     const out = await call(s.a, "correct", { action: "ungroup", id: arbeit.id, person: s.anna });
     expect(out.isError).toBeUndefined();
     expect((await call(s.a, "groups", {})).structuredContent.groups.find((g: { name: string }) => g.name === "Arbeit").count).toBe(0);
@@ -500,7 +497,7 @@ describe("privacy over MCP", () => {
 
   test("structured content carries only the fields of the output schema", async () => {
     const r = await call(s.b, "find_person", { name: "Tom" });
-    expect(Object.keys(r.structuredContent)).toEqual(["people", "next"]);
+    expect(Object.keys(r.structuredContent)).toEqual(["people", "guidance"]);
     expect(Object.keys(r.structuredContent.people[0]).sort()).toEqual(["aliases", "book", "context", "id", "name", "parts", "url"]);
   });
 });
@@ -524,7 +521,7 @@ describe("calendar feed over MCP", () => {
       active: false,
       created: false,
       url: null,
-      next: ["The feed is off: calendars subscribed to it go empty."],
+      guidance: ["The feed is off: calendars subscribed to it go empty."],
     });
     expect((await calendarRoute(new Request(next.url), next.url.split("/").pop())).status).toBe(404);
     // Each user has their own.

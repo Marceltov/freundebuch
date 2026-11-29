@@ -8,8 +8,7 @@ import { type Payloads, sign, TTL, verify } from "../auth/tokens";
 import { AuthError, NotInvitedError } from "../core/errors";
 import { cookie, readFields, sameOrigin, seeOther } from "../http/request";
 import { authFailed, authWait, clientIp } from "../chat/limits";
-import { logger } from "../core/log";
-import { checkAuthorize, issueCode } from "../oauth/routes";
+import { checkAuthorize, grant } from "../oauth/routes";
 import { publicUrl, safeNext } from "../core/urls";
 import { userFromOidc } from "../core/users";
 import { missingVars, type Provider, provider } from "./config";
@@ -28,25 +27,25 @@ function setCookie(h: Headers, name: string, value: string, maxAge: number, path
 const flightCookie = (h: Headers, value: string, maxAge: number) => setCookie(h, FLIGHT_COOKIE, value, maxAge, "/api/oidc");
 
 // Where the sign-in started: the MCP client's authorize page, or the login page keeping next.
-function failedPage(from: { next?: string; authorize?: Record<string, string> } | null, error: string): string {
+function failedPage(from: { next?: string; authorize?: string } | null, error: string): string {
   const next = safeNext(from?.next);
   return from?.authorize
-    ? `/oauth/authorize?${new URLSearchParams(from.authorize)}&error=${error}`
+    ? `/oauth/authorize?${from.authorize}&error=${error}`
     : `/login?error=${error}${next === "/" ? "" : `&next=${encodeURIComponent(next)}`}`;
 }
-const failed = (from: Parameters<typeof failedPage>[0], error: string, h: Headers) =>
-  seeOther(failedPage(from, error), { "Set-Cookie": flightCookie(h, "", 0) });
+const failed = (from: Parameters<typeof failedPage>[0], error: string, h: Headers, page = failedPage(from, error)) =>
+  seeOther(page, { "Set-Cookie": flightCookie(h, "", 0) });
 
 // The provider, or an AuthError logging which variables are missing.
 const configured = (): Provider => provider() ?? fail("sign-in is not configured", { missing: missingVars().join(",") });
 
 // Any of these on the GET means an MCP authorize request, which must come as the POST.
-const MCP_FIELDS = ["client_id", "redirect_uri", "response_type", "code_challenge", "code_challenge_method", "state", "resource"];
+const MCP_FIELDS = ["oauth_query", "client_id", "redirect_uri", "response_type", "code_challenge", "code_challenge_method", "state", "resource"];
 
 // GET: the login page's plain link (?next=). POST: the MCP authorize page's form, from this instance's own pages
 // only. There is no other consent step, so a cross-site navigation must never get a code issued for a client the
-// person never saw (open registration lets anyone register one); only checkAuthorize's fields are kept.
-async function startRequest(req: Request): Promise<{ next: string; authorize?: Record<string, string> } | Response> {
+// person never saw (open registration lets anyone register one); only a request the OAuth server signed is kept.
+async function startRequest(req: Request): Promise<{ next: string; authorize?: string } | Response> {
   const h = req.headers;
   if (req.method !== "POST") {
     const params = new URL(req.url).searchParams;
@@ -54,12 +53,10 @@ async function startRequest(req: Request): Promise<{ next: string; authorize?: R
     return { next: safeNext(params.get("next")) };
   }
   if (!sameOrigin(h)) return new Response("forbidden", { status: 403 });
-  const params = new URLSearchParams();
-  for (const [k, v] of (await readFields(req, 16 * 1024)) ?? []) if (typeof v === "string") params.append(k, v);
-  const checked = checkAuthorize(params, h);
-  if (checked.kind === "redirect") return seeOther(checked.location);
+  const query = (await readFields(req, 16 * 1024))?.get("oauth_query");
+  const checked = await checkAuthorize(new URLSearchParams(typeof query === "string" ? query : ""));
   if (checked.kind === "error") return new Response("invalid authorize request", { status: 400 });
-  return { next: "/", authorize: checked.fields };
+  return { next: "/", authorize: checked.query };
 }
 
 export async function oidcStartRoute(req: Request): Promise<Response> {
@@ -77,8 +74,8 @@ export async function oidcStartRoute(req: Request): Promise<Response> {
     return seeOther(failedPage({ next, authorize }, "sign_in_failed"));
   }
   const flight = { state: random(16), nonce: random(16), verifier: random(32), next, ...(authorize ? { authorize } : {}) };
-  // ponytail: an MCP client that registered many long redirect URIs makes this cookie exceed the browser's
-  // 4 KB; the browser drops it and the callback refuses (fails closed). Keep only the client's hash if that bites.
+  // ponytail: an authorize request with a very long state makes this cookie exceed the browser's 4 KB; the browser drops it and the
+  // callback refuses (fails closed).
   const to = authorizeUrl(p, meta, {
     redirectUri: redirectUri(h),
     state: flight.state,
@@ -125,10 +122,9 @@ export async function oidcCallbackRoute(req: Request): Promise<Response> {
     return failed(flight, "not_invited", h);
   }
   log.info("sign-in succeeded"); // never who
-  if (flight!.authorize) logger("oauth").info("authorization granted"); // never the client's self-chosen name
-  const res = flight!.authorize
-    ? issueCode(flight!.authorize, h, userId)
-    : seeOther(safeNext(flight!.next), { "Set-Cookie": setCookie(h, IDENTITY_COOKIE, sign("identity", { uid: userId }), TTL.identity) });
+  const granted = flight!.authorize ? await grant(flight!.authorize, userId) : null;
+  if (flight!.authorize && !granted) return failed(null, "sign_in_failed", h, "/oauth/authorize?error=expired");
+  const res = granted ?? seeOther(safeNext(flight!.next), { "Set-Cookie": setCookie(h, IDENTITY_COOKIE, sign("identity", { uid: userId }), TTL.identity) });
   res.headers.append("Set-Cookie", flightCookie(h, "", 0));
   return res;
 }
