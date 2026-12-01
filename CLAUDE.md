@@ -31,6 +31,7 @@ freundebuch: a personal keep-in-touch book (a shared one, your own, your work's;
 - Code, identifiers, API, tool names/descriptions, logs and docs are English. Every UI string is in `components/copy/` (web UI) or `backend/notify/copy/` (notifications), one module per language (`de.ts`, `en.ts`) with the same keys; German is the default. Server components read it with `getCopy()` after `pageViewer()`, client components with `useCopy()` (ADR 0021).
 - Never commit superpowers artifacts (`.superpowers/`, specs, plans). Architectural decisions go to `docs/adr/NNNN-*.md` (MADR).
 - `next dev` writes a "nextjs-agent-rules" block (into `AGENTS.md`). Don't commit it.
+- No backwards compatibility for renames (routes, params, keys): no redirects, no accepting old names. It has no users besides the household's two (owner, 2026-11-02). If something real would break for them, such as an installed app's share target, say so and let the owner decide. Shipped migrations still stay untouched.
 - `backend/` is framework-free and the frontend imports it only through `backend/index.ts` (enforced by eslint).
 - Env vars are `FREUNDEBUCH_*`, except `PUBLIC_URL`, `DATA_DIR`, `PORT`, `TZ`. Keep `backend/core/config.ts`, `.env.example`, `compose.yaml` and `docs/self-hosting/configuration.md` in step.
 - Private items must never leak to the other user through any read path, including counts and summaries.
